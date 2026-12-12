@@ -22,7 +22,12 @@ with the same process-local path translation and no bytecode. Steps:
      the geometric mean of the decoder's per-step max probability over the steps up to and including
      the first end token (log-probabilities captured by a forward hook on the attention decoder).
 Writes one JSON line per instance: stem, gt_idx, gt_text, polygon (as read from the annotations), pred,
-confidence, rec (indices), bezier (network-input coordinates), fit_rms, vertical, reversed.
+confidence, rec (indices), bezier (network-input coordinates), fit_rms, fit_max, poor_fit, vertical,
+reversed; and <out>.images.json: the processed images, limit, device and whether the output is
+reportable. CPU mode (--device cpu --cpu_smoke) is a smoke test of decoding and plumbing only: the CPU
+BezierAlign forward (adet/layers/csrc/BezierAlign/BezierAlign_cpu.cpp) omits the aligned -0.5 offset
+that BezierAlign_cuda.cu applies (BezierAlign defaults to aligned=True), shifting the sampled features
+by half a feature pixel, so CPU output is never reportable.
 Python 3.8 compatible.
 """
 import argparse
@@ -83,9 +88,14 @@ def main():
         p.add_argument('--' + k, required=True)
     p.add_argument('--remap', default=None, metavar='OLD=NEW')
     p.add_argument('--device', default='cuda')
+    p.add_argument('--cpu_smoke', action='store_true',
+                   help='required for --device cpu: smoke test only, output marked not reportable '
+                        '(BezierAlign_cpu.cpp forward omits the aligned -0.5 shift the CUDA kernel applies)')
     p.add_argument('--limit', type=int, default=None, help='first N images only (smoke)')
     p.add_argument('--dump_fixture', default=None, help='write rec indices + per-step log-probs (tests)')
     a = p.parse_args()
+    if a.device == 'cpu' and not a.cpu_smoke:
+        p.error('--device cpu is a smoke test only: pass --cpu_smoke')
     launch = _load('launch')
     bez = _load('bezier')
     if a.remap:
@@ -128,6 +138,7 @@ def main():
     loader = tn.Trainer.build_test_loader(cfg, a.name)
     fixture = []
     n_img = 0
+    processed = []
     with open(a.out + '.tmp', 'w') as fout, torch.no_grad():
         for batch in loader:
             assert len(batch) == 1
@@ -159,8 +170,16 @@ def main():
                     fixture.append({'rec': row['rec'], 'logp': lp[:, i].tolist(), 'pred': row['pred'],
                                     'confidence': row['confidence']})
             n_img += 1
+            processed.append(stem)
             if a.limit and n_img >= a.limit:
                 break
+    if n_img == 0:
+        sys.exit('ABCNET_REGIONS_FAILED: no image was processed')
+    # manifest of what was processed: the collector validates the rows against it
+    with open(a.out + '.images.json.tmp', 'w') as f:
+        json.dump({'images': processed, 'limit': a.limit, 'device': a.device,
+                   'reportable': a.device != 'cpu'}, f)
+    os.replace(a.out + '.images.json.tmp', a.out + '.images.json')
     os.replace(a.out + '.tmp', a.out)
     if a.dump_fixture:
         with open(a.dump_fixture, 'w') as f:

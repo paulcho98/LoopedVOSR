@@ -52,7 +52,8 @@ def _run_dir(tmp_path, which):
 
 
 def test_collect_testr_fixture(tmp_path):
-    res = O.collect(_run_dir(tmp_path, 'testr_samtext_lv1'), 'testr', 'satext_lv1', lexicon=False)
+    res = O.collect(_run_dir(tmp_path, 'testr_samtext_lv1'), 'testr', 'satext_lv1', lexicon=False, expected_stems=FIX_STEMS)
+    assert res['full_set'] is False and res['expected_stems'] == FIX_STEMS
     assert res['protocol']['e2e_none']['hmean'] == 0.3163 and not res['lexicon_invalid']
     assert res['sec_per_image'] == pytest.approx(0.088532)
     m = res['modes']['e2e_none']
@@ -65,13 +66,13 @@ def test_collect_testr_fixture(tmp_path):
 
 
 def test_collect_abcnet_fixture_both_modes(tmp_path):
-    res = O.collect(_run_dir(tmp_path, 'abcnet_samtext_lv1'), 'abcnet', 'satext_lv1', lexicon=False)
+    res = O.collect(_run_dir(tmp_path, 'abcnet_samtext_lv1'), 'abcnet', 'satext_lv1', lexicon=False, expected_stems=FIX_STEMS)
     assert set(res['modes']) == {'e2e_none', 'e2e_full'}
     assert all(len(m['instances']) == 4 for m in res['modes'].values())
 
 
 def test_protocol_instances_are_annotation_instances(tmp_path):
-    res = O.collect(_run_dir(tmp_path, 'testr_samtext_lv1'), 'testr', 'satext_lv1', lexicon=False)
+    res = O.collect(_run_dir(tmp_path, 'testr_samtext_lv1'), 'testr', 'satext_lv1', lexicon=False, expected_stems=FIX_STEMS)
     rows = OA.with_strata(res['modes']['e2e_none']['instances'], 'satext_lv1')
     assert {r['gt_text'] for r in rows} == {t['text'] for s in FIX_STEMS for t in T.load_annotations('satext_lv1')[s]}
     assert all(r['level'] == 'lv1' and r['height_bin'] for r in rows)
@@ -209,7 +210,8 @@ def test_compare_tair_end_to_end_synthetic():
                       'outcome': 'correct' if c else 'missed'} for i, (t, c) in enumerate(zip(ann[s], ok))]
         unit = {'seed': 0, 'n_steps': 1, 'n_loops': 1, 'color_fix': 'adain', 'dataset': 'satext_lv1',
                 'identity': ['w', 'j']}
-        return {'spotter': 'testr', 'dataset': 'satext_lv1', 'unit': unit,
+        return {'spotter': 'testr', 'dataset': 'satext_lv1', 'unit': unit, 'expected_stems': sorted(stems),
+                'full_set': True,
                 'modes': {'e2e_none': {'per_image': per_image, 'instances': inst}}}
     a, b = res(False), res(True)
     a['images_sha256'], b['images_sha256'] = 'ha', 'hb'
@@ -245,6 +247,9 @@ def test_compare_tair_end_to_end_synthetic():
     assert r['pairing_verified'] is False and r['identity_verified'] is False and r['b']['linked'] is False
     with pytest.raises(ValueError, match='e2e_full'):
         OA.compare_tair(a, b, mode='e2e_full', n_boot=10)
+    assert out['full_set'] is True
+    with pytest.raises(ValueError, match='different image sets'):
+        OA.compare_tair(a, dict(b, expected_stems=sorted(stems)[1:]), n_boot=10)
     t = out['transitions']['all']
     assert t['wrong->right'] + t['right->wrong'] == 1000  # instance 0 of every image flipped
     assert sum(t.values()) == 2206 and set(out['transitions']) == {'all', 'height_bin', 'length_bin', 'kind', 'level'}
@@ -408,7 +413,7 @@ def test_lexicon_invalid_drops_e2e_full(tmp_path):
     d = _run_dir(tmp_path, 'abcnet_samtext_lv1')
     with open(os.path.join(d, 'run.log'), 'a') as f:
         f.write('[07/13 02:20:56] adet WARNING: Full lexicon/pair file not found for x at y or z\n')
-    res = O.collect(d, 'abcnet', 'satext_lv1', lexicon=False)
+    res = O.collect(d, 'abcnet', 'satext_lv1', lexicon=False, expected_stems=FIX_STEMS)
     assert res['lexicon_invalid'] and 'e2e_full' not in res['protocol'] and 'e2e_full' not in res['modes']
     assert 'e2e_none' in res['modes']
     with pytest.raises(ValueError, match='e2e_full'):
@@ -440,9 +445,23 @@ def test_protocol_details_validated(tmp_path):
     a['gt_points'], b['gt_points'] = b['gt_points'], a['gt_points']
     json.dump(j, open(p, 'w'))
     with pytest.raises(ValueError, match='px from annotation'):
-        O.collect(d, 'testr', 'satext_lv1', lexicon=False)
+        O.collect(d, 'testr', 'satext_lv1', lexicon=False, expected_stems=FIX_STEMS)
     j['unmatched_gt'] = [b]  # one instance missing
     b['gt_points'] = a['gt_points']
     json.dump(j, open(p, 'w'))
     with pytest.raises(ValueError, match='missing'):
-        O.collect(d, 'testr', 'satext_lv1', lexicon=False)
+        O.collect(d, 'testr', 'satext_lv1', lexicon=False, expected_stems=FIX_STEMS)
+
+
+def test_whole_image_omission_is_caught(tmp_path):
+    # the default expected set is the whole dataset (from the coco json), not what the output contains
+    with pytest.raises(ValueError, match='lacks 997 expected images'):
+        O.collect(_run_dir(tmp_path, 'testr_samtext_lv1'), 'testr', 'satext_lv1', lexicon=False)
+    # an image absent from BOTH summary.csv and the details is caught against the recorded set
+    d = _run_dir(tmp_path / 'x', 'testr_samtext_lv1')
+    os.remove(os.path.join(d, 'details', 'sa_828073_crop_1.json'))
+    csv_p = os.path.join(d, 'details', 'summary.csv')
+    lines = [x for x in open(csv_p).read().splitlines() if not x.startswith('sa_828073_crop_1,')]
+    open(csv_p, 'w').write('\n'.join(lines) + '\n')
+    with pytest.raises(ValueError, match='lacks 1 expected images'):
+        O.collect(d, 'testr', 'satext_lv1', lexicon=False, expected_stems=FIX_STEMS)

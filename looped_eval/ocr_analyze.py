@@ -21,7 +21,6 @@ import numpy as np
 
 from looped_eval.analyze import cluster_bootstrap, source_of
 from looped_eval.ocr_common import cluster_bootstrap_prf_diff, strata, transition_table
-from looped_eval.ocr_tair import expected_files
 from looped_eval.text_regions import instances_for
 
 STRATA = ('height_bin', 'length_bin', 'kind', 'level')
@@ -92,6 +91,15 @@ def _header(res_a, res_b, paths, checks):
             'b': provenance(res_b, paths[1]), **checks}
 
 
+def check_stem_sets(res_a, res_b):
+    """Both runs must have been asked for the same recorded image set; returns whether it is the full set."""
+    if res_a.get('expected_stems') is None or res_b.get('expected_stems') is None:
+        raise ValueError('a run has no recorded expected image set')
+    if res_a['expected_stems'] != res_b['expected_stems']:
+        raise ValueError('runs were asked for different image sets')
+    return bool(res_a.get('full_set') and res_b.get('full_set'))
+
+
 def compare_tair(res_a, res_b, mode='e2e_none', n_boot=10000, seed=0, same_checkpoint=True,
                  allow_unverified=False, allow_unlinked=False, paths=(None, None)):
     for k in ('spotter', 'dataset'):
@@ -101,10 +109,11 @@ def compare_tair(res_a, res_b, mode='e2e_none', n_boot=10000, seed=0, same_check
         if mode not in r['modes'] or (mode == 'e2e_full' and r.get('lexicon_invalid')):
             raise ValueError(f'{mode} is not available in a run (lexicon invalid or not scored)')
     checks = check_pairing(res_a, res_b, same_checkpoint, allow_unverified, allow_unlinked)
+    checks['full_set'] = check_stem_sets(res_a, res_b)
     ma, mb = res_a['modes'][mode], res_b['modes'][mode]
     pa = {r['stem']: r for r in ma['per_image']}
     pb = {r['stem']: r for r in mb['per_image']}
-    images = {os.path.splitext(n)[0] for n in expected_files(res_a['dataset'])}  # this dataset's images only
+    images = set(res_a['expected_stems'])  # the recorded image set (the whole dataset for real runs)
     keep = sorted(s for s in pa if s in pb and s in images)
     if len(keep) != len(images):
         raise ValueError(f'per-image counts cover {len(keep)} of {len(images)} images')
@@ -134,7 +143,13 @@ def compare_regions(res_a, res_b, n_boot=10000, seed=0, same_checkpoint=True, al
     for k in ('recogniser', 'dataset'):
         if res_a[k] != res_b[k]:
             raise ValueError(f'runs differ in {k}: {res_a[k]} vs {res_b[k]}')
+    for r in (res_a, res_b):
+        if not r.get('reportable'):
+            raise ValueError('a region run is not reportable (CPU smoke run)')
+        if not r.get('linked'):
+            raise ValueError('a region run has no linked eval_looped unit; unlinked results are not comparable')
     checks = check_pairing(res_a, res_b, same_checkpoint, allow_unverified, allow_unlinked)
+    checks['full_set'] = check_stem_sets(res_a, res_b)
     return {**_header(res_a, res_b, paths, checks), 'recogniser': res_a['recogniser'], 'dataset': res_a['dataset'],
             **compare_region_rows(res_a['rows'], res_b['rows'], res_a['dataset'], n_boot, seed)}
 

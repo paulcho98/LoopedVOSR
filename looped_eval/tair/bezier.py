@@ -17,6 +17,10 @@ chord-length parameters and refined by re-projecting the points onto the curve (
 import numpy as np
 
 
+POOR_FIT_REL = 0.10  # poor_fit: a polygon point lies farther than 10% of the text height from its curve
+# (flags 10 of 2206 SA-Text and 5 of 1857 Real-Text instances; worst 22.6 px on a 95-px-high word)
+
+
 def signed_area(points):
     p = np.asarray(points, dtype=np.float64)
     x, y = p[:, 0], p[:, 1]
@@ -57,8 +61,8 @@ def eval_cubic(ctrl, t):
 
 def polygon_to_bezier(polygon):
     """16-point polygon -> (16,) ABCNet bezier [top p0..p3, bottom stored reading-end first], plus info:
-    {'reversed': bool, 'fit_rms': rms distance of the polygon points to their fitted curves,
-     'vertical': top chord steeper than 45 degrees}."""
+    {'reversed': bool, 'fit_rms' / 'fit_max': rms / max distance of the polygon points to their fitted
+     curves, 'poor_fit': fit_max > POOR_FIT_REL x text height, 'vertical': top chord steeper than 45 degrees}."""
     p = np.asarray(polygon, dtype=np.float64)
     if p.shape != (16, 2) or not np.isfinite(p).all():
         raise ValueError(f'expected a 16-point polygon of finite coordinates, got shape {p.shape}')
@@ -71,7 +75,10 @@ def polygon_to_bezier(polygon):
     (ct, tt), (cb, tb) = fit_cubic(top), fit_cubic(bottom)
     res = np.concatenate([eval_cubic(ct, tt) - top, eval_cubic(cb, tb) - bottom])
     chord = top[-1] - top[0]
-    info = {'reversed': bool(reversed_), 'fit_rms': float(np.sqrt((res ** 2).sum(1).mean())),
+    dev = np.sqrt((res ** 2).sum(1))
+    height = float(np.linalg.norm(p[:8] - p[::-1][:8], axis=1).mean())
+    info = {'reversed': bool(reversed_), 'fit_rms': float(np.sqrt((dev ** 2).mean())), 'fit_max': float(dev.max()),
+            'poor_fit': bool(dev.max() > POOR_FIT_REL * height),
             'vertical': bool(abs(chord[1]) > abs(chord[0]))}
     return np.concatenate([ct, cb]).reshape(16), info
 

@@ -52,8 +52,17 @@ TAIR_DATASETS = {
 
 def expected_files(dataset):
     """Sorted image file names the coco json (and so the protocol's data loader) expects."""
+    return sorted(coco_files(dataset))
+
+
+def coco_files(dataset):
+    """Image file names in coco json order (the order the protocol's test loader visits them)."""
     with open(TAIR_DATASETS[dataset][2]) as f:
-        return sorted(im['file_name'] for im in json.load(f)['images'])
+        return [im['file_name'] for im in json.load(f)['images']]
+
+
+def all_stems(dataset):
+    return sorted(os.path.splitext(n)[0] for n in coco_files(dataset))
 
 
 # ----------------------------------------------------------------------------- parsing
@@ -123,11 +132,19 @@ def restricted(per_image, stems):
             'det': {'precision': dp, 'recall': dr, 'hmean': df}}
 
 
-def collect(out_dir, spotter, dataset, lexicon):
-    """Parse a finished run directory into the result record."""
+def collect(out_dir, spotter, dataset, lexicon, expected_stems=None):
+    """Parse a finished run directory into the result record.
+
+    expected_stems: the images the run was asked to score; default (and always for real runs) every
+    image of the dataset, taken from the coco json, not from the output. Every expected image must
+    appear in summary.csv and every annotated instance of every expected image exactly once in the
+    details. A subset is only for tests on recorded fixtures and is recorded as such (full_set false)."""
     with open(os.path.join(out_dir, 'run.log'), encoding='utf-8', errors='replace') as f:
         log = f.read()
-    stems = {os.path.splitext(n)[0] for n in expected_files(dataset)}
+    full = all_stems(dataset)
+    stems = set(full if expected_stems is None else expected_stems)
+    if not stems <= set(full):
+        raise ValueError('expected stems outside the dataset')
     # ABCNet v2 writes details per lexicon mode into sub-directories; TESTR directly.
     sub = {'testr': {'e2e_full' if lexicon else 'e2e_none': ''},
            'abcnet': {'e2e_none': 'non_lexicon', 'e2e_full': 'lexicon'}}[spotter]
@@ -139,15 +156,19 @@ def collect(out_dir, spotter, dataset, lexicon):
     for mode, d in sub.items():
         ddir = os.path.join(out_dir, 'details', d)
         per_image = read_summary_csv(os.path.join(ddir, 'summary.csv'))
+        absent = sorted(stems - {r['stem'] for r in per_image})
+        if absent:
+            raise ValueError(f'{ddir}/summary.csv lacks {len(absent)} expected images (e.g. {absent[:3]})')
         instances = [r for r in read_instances(ddir) if r['stem'] in stems]
-        # every annotated instance of every scored image, exactly once, with matching string and polygon
-        validate_instances(instances, dataset, {r['stem'] for r in per_image} & stems, 'gt_points', GT_POINT_TOL)
+        # every annotated instance of every EXPECTED image, exactly once, with matching string and polygon
+        validate_instances(instances, dataset, stems, 'gt_points', GT_POINT_TOL)
         modes[mode] = {'restricted': restricted(per_image, stems), 'per_image': per_image, 'instances': instances}
     m = re.search(r'Total inference time: ([0-9:.]+) \(([0-9.]+) s / (?:img|iter)', log)
     protocol = protocol_numbers(parse_copypaste(log), spotter, lexicon)
     if lexicon_missing:
         protocol.pop('e2e_full', None)
     return {'spotter': spotter, 'dataset': dataset, 'lexicon_run': lexicon, 'protocol': protocol,
+            'expected_stems': sorted(stems), 'full_set': stems == set(full),
             'lexicon_invalid': bool(lexicon_missing), 'sec_per_image': float(m.group(2)) if m else None,
             'modes': modes}
 
@@ -215,6 +236,8 @@ def linked_unit(image_dir, dataset, allow_unlinked=False):
         return None, fp
     if unit['dataset'] != dataset:
         raise SystemExit(f'{image_dir} belongs to a {unit["dataset"]} unit, not {dataset}')
+    if not unit['identity']:
+        raise SystemExit(f'{image_dir}: its unit has no checkpoint identity (no manifest)')
     if not unit['export_images'] or not unit['export_sha256']:
         raise SystemExit(f'{image_dir}: its unit did not record an image export (manifest.export_images / hash)')
     if unit['export_sha256'] != fp:

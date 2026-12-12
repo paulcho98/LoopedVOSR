@@ -1,8 +1,11 @@
 """CPU tests for ABCNet v2 recognition inside ground-truth regions (E3), everything not needing the model.
 
 tests/fixtures/abcnet_regions/ holds output recorded on CPU inside abcnet_tair (2026-12-12): the region
-recogniser run with --device cpu on two SA-Text HQ images (3 instances), and for those instances the
-decoder's per-step log-probabilities, recognised indices, decoded strings and confidences.
+recogniser run with --device cpu --cpu_smoke --limit 2 on two SA-Text HQ images (3 instances), its
+processed-image manifest, and for those instances the decoder's per-step log-probabilities, recognised
+indices, decoded strings and confidences. These fixtures test decoding and plumbing only, NOT geometry:
+the CPU BezierAlign forward omits the aligned -0.5 offset of the CUDA kernel. The first GPU agreement
+run is the geometry check.
 Run: CUDA_VISIBLE_DEVICES= python -m pytest -q tests/test_eval_abcnet.py
 """
 import importlib.util
@@ -154,55 +157,159 @@ def test_syncbn_swap_is_exact_in_eval():
 # --------------------------------------------------------------------------- runner and parsing
 
 def test_collect_recorded_rows():
-    rows, summary = OB.collect(os.path.join(FIX, 'regions_hq_2images.jsonl'), 'satext_lv1')
+    path = os.path.join(FIX, 'regions_hq_2images.jsonl')  # recorded with --device cpu --cpu_smoke --limit 2
+    with pytest.raises(ValueError, match='not reportable'):  # CPU smoke output is refused by default
+        OB.collect(path, 'satext_lv1', expected_stems=TWO)
+    rows, summary, info = OB.collect(path, 'satext_lv1', expected_stems=TWO, allow_smoke=True)
     assert len(rows) == 3 and all(r['correct'] for r in rows) and summary['word_accuracy'] == 1.0
-    assert {'height_bin', 'length_bin', 'kind', 'level', 'fit_rms'} <= set(rows[0])
+    assert {'height_bin', 'length_bin', 'kind', 'level', 'fit_rms', 'fit_max', 'poor_fit'} <= set(rows[0])
+    assert info == {'device': 'cpu', 'reportable': False, 'limit': 2, 'n_processed_images': 2,
+                    'expected_stems': TWO, 'full_set': False}
+    assert OB.requested_stems('satext_lv1', 2) == TWO  # what the runner records for --limit 2 (coco order)
+
+
+TWO = ['sa_827563_crop_0', 'sa_827622_crop_0']
+
+
+def _write(tmp_path, lines, images=None, limit=2, reportable=False):
+    bad = tmp_path / 'r.jsonl'
+    bad.write_text(''.join(json.dumps(r) + '\n' for r in lines))
+    images = images if images is not None else sorted({r['stem'] for r in lines}) or ['sa_827563_crop_0']
+    (tmp_path / 'r.jsonl.images.json').write_text(json.dumps(
+        {'images': images, 'limit': limit, 'device': 'cpu' if not reportable else 'cuda', 'reportable': reportable}))
+    return str(bad)
 
 
 def test_collect_rejects_mismatch(tmp_path):
     with open(os.path.join(FIX, 'regions_hq_2images.jsonl')) as f:
         lines = [json.loads(x) for x in f]
-    bad = tmp_path / 'r.jsonl'
-    bad.write_text(''.join(json.dumps(dict(r, gt_text='X') if i == 0 else r) + '\n' for i, r in enumerate(lines)))
+    c = lambda p, exp=TWO: OB.collect(p, 'satext_lv1', expected_stems=exp, allow_smoke=True)  # noqa: E731
     with pytest.raises(ValueError, match='GT text'):
-        OB.collect(str(bad), 'satext_lv1')
-    bad.write_text(''.join(json.dumps(r) + '\n' for r in lines[1:]))
+        c(_write(tmp_path, [dict(r, gt_text='X') if i == 0 else r for i, r in enumerate(lines)]))
+    # an image the run was asked for but did not process (absent from manifest and rows)
+    with pytest.raises(ValueError, match='expected exactly 2'):
+        c(_write(tmp_path, lines[:2], images=['sa_827563_crop_0']))
     with pytest.raises(ValueError, match='missing'):
-        OB.collect(str(bad), 'satext_lv1')
-    bad.write_text(''.join(json.dumps(r) + '\n' for r in lines + lines[:1]))
+        c(_write(tmp_path, lines[1:], images=['sa_827563_crop_0', 'sa_827622_crop_0']))
     with pytest.raises(ValueError, match='duplicate'):
-        OB.collect(str(bad), 'satext_lv1')
+        c(_write(tmp_path, lines + lines[:1]))
     a, b = lines[0], lines[1]  # two instances of one image: swap their polygons
-    bad.write_text(''.join(json.dumps(r) + '\n' for r in [dict(a, polygon=b['polygon']), dict(b, polygon=a['polygon'])]
-                           + lines[2:]))
     with pytest.raises(ValueError, match='px from annotation'):
-        OB.collect(str(bad), 'satext_lv1')
+        c(_write(tmp_path, [dict(a, polygon=b['polygon']), dict(b, polygon=a['polygon'])] + lines[2:]))
+    # an image in the manifest without rows (instances of a processed image missing)
+    with pytest.raises(ValueError, match='missing'):
+        c(_write(tmp_path, lines[:2], images=['sa_827563_crop_0', 'sa_827622_crop_0']))
+    # zero rows
+    with pytest.raises(ValueError, match='no rows'):
+        c(_write(tmp_path, [], images=['sa_827563_crop_0']))
+    # by default the expected set is the whole dataset, not what the output contains
+    with pytest.raises(ValueError, match='expected exactly 1000'):
+        c(_write(tmp_path, lines, limit=None), exp=None)
+    with pytest.raises(ValueError, match='expected exactly 2'):
+        c(_write(tmp_path, lines, images=['sa_827563_crop_0', 'sa_827622_crop_0', 'not_an_image']))
+    with pytest.raises(ValueError, match='outside'):
+        c(_write(tmp_path, lines), exp=['not_an_image'])
+
+
+def test_poor_fit_flag():
+    ok, _ = B.polygon_to_bezier(_poly(lambda u: (100 + 200 * u, 50.0), lambda u: (100 + 200 * u, 80.0)))
+    kink = np.asarray(_poly(lambda u: (100 + 200 * u, 50.0), lambda u: (100 + 200 * u, 80.0)))
+    kink[3, 1] -= 12  # one top point 12 px off a 30-px-high word: more than 10% of the height from any cubic
+    _, info = B.polygon_to_bezier(kink)
+    assert info['poor_fit'] and info['fit_max'] > 0.1 * 30
+    _, info_ok = B.polygon_to_bezier(_poly(lambda u: (100 + 200 * u, 50.0), lambda u: (100 + 200 * u, 80.0)))
+    assert not info_ok['poor_fit'] and info_ok['fit_max'] < 1e-6
+    n = sum(B.polygon_to_bezier(t['polygon'])[1]['poor_fit'] for inst in T.load_annotations('satext_lv1').values()
+            for t in inst)
+    assert n == 10
 
 
 def test_build_command(tmp_path):
-    cmd = OB.build_command('realtext', str(tmp_path), str(tmp_path / 'o'), device='cpu', limit=2)
-    assert cmd[1] == '-I' and cmd[2] == OB.SCRIPT and cmd[cmd.index('--device') + 1] == 'cpu'
+    with pytest.raises(SystemExit, match='cpu_smoke'):
+        OB.build_command('realtext', str(tmp_path), str(tmp_path / 'o'), device='cpu', limit=2)
+    cmd = OB.build_command('realtext', str(tmp_path), str(tmp_path / 'o'), device='cpu', limit=2, cpu_smoke=True)
+    assert cmd[1] == '-I' and cmd[2] == OB.SCRIPT and cmd[cmd.index('--device') + 1] == 'cpu' and '--cpu_smoke' in cmd
     assert cmd[cmd.index('--annotations') + 1] == T.ANNOTATIONS['realtext']
     assert cmd[cmd.index('--name') + 1].startswith('real_benchmark__lvosr_regions_')
     assert ('--remap' in cmd) == (not os.path.isdir(O.OLD_ROOT))
+    assert '--cpu_smoke' not in OB.build_command('realtext', str(tmp_path), str(tmp_path / 'o'))
+
+
+def _region(rows, **kw):
+    return {'dataset': 'satext_lv1', 'images_sha256': 'h', 'rows': rows, 'limit': None, 'reportable': True, **kw}
+
+
+def _tair(preds, corrects):
+    inst = [{'stem': 's', 'gt_idx': i, 'pred': p, 'correct': c, 'outcome': 'missed' if p is None else
+             ('correct' if c else 'wrong_text')} for i, (p, c) in enumerate(zip(preds, corrects))]
+    return {'spotter': 'abcnet', 'dataset': 'satext_lv1', 'images_sha256': 'h', 'modes': {'e2e_none': {'instances': inst}}}
+
+
+ROWS = [{'stem': 's', 'gt_idx': i, 'pred': p, 'correct': c} for i, (p, c) in
+        enumerate([('ABC', True), ('XY', False), ('Q', True), ('W', True), ('Z', True)])]
 
 
 def test_agreement_criteria():
-    rows = [{'stem': 's', 'gt_idx': i, 'pred': p, 'correct': c} for i, (p, c) in
-            enumerate([('ABC', True), ('XY', False), ('Q', True), ('W', True), ('Z', True)])]
-    region = {'dataset': 'satext_lv1', 'images_sha256': 'h', 'rows': rows}
-
-    def tair(preds, corrects):
-        inst = [{'stem': 's', 'gt_idx': i, 'pred': p, 'correct': c, 'outcome': 'missed' if p is None else
-                 ('correct' if c else 'wrong_text')} for i, (p, c) in enumerate(zip(preds, corrects))]
-        return {'spotter': 'abcnet', 'dataset': 'satext_lv1', 'images_sha256': 'h',
-                'modes': {'e2e_none': {'instances': inst}}}
-    ok = OB.agreement(region, tair(['abc', 'XY', 'Q', 'W', None], [True, False, True, True, False]))
-    assert ok['n_matched'] == 4 and ok['agreement'] == 1.0 and ok['passed']
-    bad = OB.agreement(region, tair(['abc', 'XX', 'P', 'V', 'Z'], [True, False, True, True, True]))
+    ok = OB.agreement(_region(ROWS), _tair(['abc', 'XY', 'Q', 'W', None], [True, False, True, True, False]))
+    assert ok['n_spotting_matched'] == ok['n_compared'] == 4 and ok['agreement'] == 1.0 and ok['passed']
+    assert 'casefold' in ok['definitions']['agreement']
+    bad = OB.agreement(_region(ROWS), _tair(['abc', 'XX', 'P', 'V', 'Z'], [True, False, True, True, True]))
     assert bad['agreement'] == pytest.approx(2 / 5) and not bad['passed']
+    # case folding only: punctuation is not normalised away
+    rows = [dict(ROWS[0], pred='WORD!')]
+    assert OB.agreement(_region(rows), _tair(['word'], [False]))['agreement'] == 0.0
+    assert OB.agreement(_region(rows), _tair(['word!'], [False]))['agreement'] == 1.0
     with pytest.raises(ValueError, match='images_sha256'):
-        OB.agreement(dict(region, images_sha256='other'), tair(['a'] * 5, [True] * 5))
+        OB.agreement(_region(ROWS, images_sha256='other'), _tair(['a'] * 5, [True] * 5))
+
+
+def test_agreement_refuses_partial_inputs():
+    t = _tair(['abc', 'XY', 'Q', 'W', 'Z'], [True, False, True, True, True])
+    with pytest.raises(ValueError, match='full, reportable'):
+        OB.agreement(_region(ROWS, limit=50), t)
+    with pytest.raises(ValueError, match='full, reportable'):
+        OB.agreement(_region(ROWS, reportable=False), t)
+    with pytest.raises(ValueError, match='5 matched spotting instances but 4'):
+        OB.agreement(_region(ROWS[:4]), t)  # a matched instance without a region row
+
+
+def test_failed_agreement_exits_nonzero(tmp_path, monkeypatch):
+    region = dict(_region(ROWS), summary={}, linked=True)
+    monkeypatch.setattr(OB, 'run', lambda *a, **k: region)
+    (tmp_path / 'tair.json').write_text(json.dumps(_tair(['abc', 'XX', 'P', 'V', 'Z'], [True] * 5)))
+    (tmp_path / 'o').mkdir()
+    with pytest.raises(SystemExit, match='AGREEMENT CHECK FAILED'):
+        OB.main(['--images', 'x', '--dataset', 'satext_lv1', '--out', str(tmp_path / 'o'), '--gpu', '0',
+                 '--agreement_with', str(tmp_path / 'tair.json')])
+    assert json.loads((tmp_path / 'o' / 'agreement.json').read_text())['passed'] is False
+    with pytest.raises(SystemExit):  # limited or CPU runs cannot be combined with the agreement check
+        OB.main(['--images', 'x', '--dataset', 'satext_lv1', '--out', str(tmp_path / 'o'), '--gpu', '0',
+                 '--limit', '5', '--agreement_with', str(tmp_path / 'tair.json')])
+
+
+def test_unlinked_region_results(tmp_path, monkeypatch):
+    import shutil
+    sys.path.insert(0, os.path.join(ROOT, 'tests'))
+    import test_eval_ocr as TO
+    E, TC, argv, out, ex = TO._exported_unit(tmp_path, monkeypatch)
+    shutil.copytree(ex, tmp_path / 'ext')
+    with pytest.raises(SystemExit, match='no eval_looped unit'):
+        OB.run('toy', str(tmp_path / 'ext'), str(tmp_path / 'o1'), 0)
+    monkeypatch.setattr(OB.subprocess, 'call', lambda *a, **k: 0)
+    monkeypatch.setitem(T.ANNOTATIONS, 'toy', 'not-read-collect-is-faked')
+    monkeypatch.setattr(OB, 'collect', lambda *a, **k: ([], {}, {'device': 'cuda', 'reportable': True,
+                                                                 'limit': None, 'n_processed_images': 3,
+                                                                 'expected_stems': ['a', 'b', 'c'],
+                                                                 'full_set': True}))
+    res = OB.run('toy', str(tmp_path / 'ext'), str(tmp_path / 'o2'), 0, allow_unlinked=True)
+    assert res['linked'] is False and res['unit'] is None
+    linked = OB.run('toy', str(ex), str(tmp_path / 'o3'), 0)
+    assert linked['linked'] is True and linked['unit']['identity']
+    from looped_eval import ocr_analyze as OA
+    with pytest.raises(ValueError, match='not comparable'):
+        OA.compare_regions(res, linked, allow_unlinked=True, allow_unverified=True)
+    with pytest.raises(ValueError, match='not reportable'):
+        OA.compare_regions(dict(linked, reportable=False), dict(linked, images_sha256='x'))
 
 
 def test_regions_script_parses_under_env_python():
