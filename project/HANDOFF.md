@@ -4,9 +4,17 @@ Read this first. Then `project/plan.md` section 11 (11.11 onward for results, 11
 
 ---
 
-## State at Sat 2026-12-12 16:40 KST
+## State at Sat 2026-12-12 17:50 KST
 
-**Nothing of ours is running on any GPU, and nothing may start until the `lipforcing` session sends its all-clear.** Its latest estimate (message of Sat 2026-12-12, about 17:00 KST): its run is at iteration 270 of 600 and should end about Sun 2026-12-13 01:30–02:00 KST, with about 30 minutes of evaluation after, so expect the all-clear around **02:30–03:00 KST Sunday** if the run finishes cleanly (earlier estimate was 10:00–12:00). Until then all 8 GPUs stay with it. It will address the all-clear to `looped_sr`; a session with another name must message it. The code is complete, reviewed and pushed. No valid result about looping exists yet.
+**Nothing of ours is running on any GPU, and nothing may start until the `lipforcing` session sends its all-clear.** Its reply of Sat 2026-12-12 17:15 KST to the new session: run at iteration 412 of 600, healthy; ends about Sun 2026-12-13 01:30–02:00 KST; its evaluation then uses GPUs 0–5 for about 30 minutes; all-clear around **02:30–03:00 KST Sunday**. Until then all 8 GPUs stay with it. The current session kept the name `looped_sr`, so the all-clear reaches it; a session with another name must message lipforcing. Lipforcing agreed to the plan (one card for checks, then all eight) and knows of no further GPU job of its own after its evaluation. The code is complete, reviewed and pushed. No valid result about looping exists yet.
+
+Found by the session that picked this up (2026-12-12 17:15–17:50 KST, CPU only):
+
+- **CPU tests:** 471 passed (all five files).
+- **Lipforcing's cap after the all-clear: add nothing to `/mnt/sde`** (about 65 GiB will be free there). The pilot scripts therefore use `TMPDIR=/mnt/sdf/hyunbin/LoopedVOSR/.tmp`.
+- **Pilot wrapper scripts** in `project/scripts/pilot/` (`env.sh`, `gpu_checks.sh`, `launch_train.sh`, `track_eval.sh`, `track_wave.sh`, `wait_runs.sh`). They only call the reviewed commands below with the options written here; they were not sent to Codex. After each launch, compare the run's `args.json` with its config.
+- **Tracking evaluations cannot share a card with training:** set A at 4 images per card peaks at 40 GB of 48 GB. With two 4-card runs per wave no card is free, so the 1000-step tracking evaluations of a wave run in the gap after it, spread over all 8 cards (`track_wave.sh`). During a wave, watch the training loss by pass count in `step_log.jsonl`. Wave 4 runs `A_loop_rms_bp2` alone; its 4 free cards take the step-5000 evaluations. `A_loop_rms_lr3` runs only if cards would otherwise idle.
+- **Disk budget on `/mnt/sdf` (539 GB free):** one checkpoint is 12 GB (8.1 GB resume state, 3.9 GB clean weights), so a finished 5,000-step run holds 60 GB. Set A's seven runs need 420 GB; sets B and C another 240 GB, which does not fit. Asked the user (2026-12-12 17:50) whether the resume state of the 1000–4000 checkpoints of a finished run may be deleted once its step-5000 checkpoint is complete (27.6 GB per run instead of 60). **No answer yet; do not delete without one.**
 
 ### What is established
 
@@ -53,13 +61,15 @@ The old paths `/mnt/sde/hyunbin/LoopedVOSR/{plan.md,reviews,release_gpus.sh,prun
 
 ### Next steps, in order, once lipforcing gives the all-clear
 
-All commands run from `/mnt/sde/hyunbin/LoopedVOSR/VOSR` with:
+All commands run from `/mnt/sde/hyunbin/LoopedVOSR/VOSR` with (this is what `project/scripts/pilot/env.sh` sets):
 
 ```bash
-export PYTHONPATH=. TMPDIR=/mnt/sde/hyunbin/LoopedVOSR/.tmp HF_HUB_DISABLE_IMPLICIT_TOKEN=1 \
+export PYTHONPATH=. TMPDIR=/mnt/sdf/hyunbin/LoopedVOSR/.tmp HF_HUB_DISABLE_IMPLICIT_TOKEN=1 \
        TORCH_HOME=$PWD/preset/ckpts/torch_cache HF_HOME=/mnt/sde/hyunbin/LoopedVOSR/.hf_cache WANDB_MODE=disabled
 PY=/mnt/sde/hyunbin/LoopedVOSR/env/bin
 ```
+
+The wrappers in `project/scripts/pilot/` run the steps below: `gpu_checks.sh g g g g` (step 2, the four scripts in parallel), `launch_train.sh <config> <run> <cards> <port> [key=value ...]` (step 3), `wait_runs.sh <log|ckpt> <step> <runs...>` (one line when the runs reach a step, stall, or a foreign process appears on a GPU), `track_eval.sh` and `track_wave.sh <jobs-file> <gpus...>` (step 4).
 
 1. **Coordinate.** Confirm all cards are empty, message `lipforcing` (rule 1).
 2. **GPU checks, one card, about 10 minutes. All must pass before any looped run.** None of these has ever run on a GPU.
@@ -95,7 +105,7 @@ CUDA_VISIBLE_DEVICES="" TORCHDYNAMO_DISABLE=1 OMP_NUM_THREADS=8 PYTHONPATH=. ../
   tests/test_looped.py tests/test_eval_core.py tests/test_eval_mech.py tests/test_eval_ocr.py tests/test_eval_abcnet.py
 ```
 
-Last results: `test_looped.py` 353 passed; the four evaluation files 118 passed plus the later additions.
+Last results (2026-12-12 17:35 KST): 471 passed in 5 minutes (all five files together).
 
 ### Things a new session should know that are easy to miss
 
