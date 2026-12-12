@@ -19,6 +19,11 @@ KW = dict(input_size=8, patch_size=2, in_channels=8, out_channels=4, hidden_size
           use_rope=True, use_rmsnorm=True)
 
 
+def grad_ok(g):
+    """A gradient is present: not None, every value finite, and not all zero (NaN/inf fail)."""
+    return g is not None and bool(torch.isfinite(g).all()) and bool(g.abs().sum() > 0)
+
+
 @pytest.fixture(autouse=True)
 def _no_cuda_rng(monkeypatch):
     # the RCGM loss saves/restores the CUDA RNG state; make that a no-op on CPU
@@ -129,8 +134,8 @@ def test_gradient_only_through_last_pass(use_checkpoint):
     if use_checkpoint:
         assert seen[-1] is True  # recomputation in backward happens for the last pass only
         assert len(seen) == 4
-    assert m1.loop_fuse.weight.grad is not None and m1.loop_fuse.weight.grad.abs().sum() > 0
-    assert m1.x_embedder.proj.weight.grad.abs().sum() > 0
+    assert grad_ok(m1.loop_fuse.weight.grad)
+    assert grad_ok(m1.x_embedder.proj.weight.grad)
 
     # the gradient equals that of a manual "previous passes detached" computation
     g_loop = {n: p.grad.clone() for n, p in m1.named_parameters() if p.grad is not None}
@@ -265,9 +270,9 @@ def test_loss_sets_forward_backward_and_n_loops(loss_set, n_loops):
     assert all(v == "absent" for v in t_log)        # teacher never gets n_loops
     assert torch.isfinite(loss)
     loss.backward()
-    assert student.x_embedder.proj.weight.grad.abs().sum() > 0
+    assert grad_ok(student.x_embedder.proj.weight.grad)
     if n_loops > 1:
-        assert student.loop_fuse.weight.grad.abs().sum() > 0
+        assert grad_ok(student.loop_fuse.weight.grad)
     assert all(p.grad is None for p in tea.parameters())
     assert all(p.grad is None for p in dec.parameters())
 
@@ -291,8 +296,8 @@ def test_set_a_gradient_reaches_student_not_decoder():
     loss, _ = vosr.loss_recon_onestep(student, lq, [torch.randn(2, 16, 32)], torch.rand(2, 3, 16, 16) * 2 - 1,
                                       lambda zl: dec(zl / 0.18215), lpips_fn, n_loops=1)
     loss.backward()
-    assert student.final_layer.linear.weight.grad.abs().sum() > 0
-    assert student.blocks[0].attn.qkv.weight.grad.abs().sum() > 0
+    assert grad_ok(student.final_layer.linear.weight.grad)
+    assert grad_ok(student.blocks[0].attn.qkv.weight.grad)
     assert all(p.grad is None for p in dec.parameters())
     assert student.loop_fuse.weight.grad is None   # unused at n_loops == 1
 
@@ -405,7 +410,7 @@ def test_rms_gradient_only_last_pass():
     x, t, r, z = _inputs()
     m(x, t, r, z, n_loops=3).square().mean().backward()
     assert seen == [False, False, True]
-    assert m.loop_fuse.weight.grad.abs().sum() > 0
+    assert grad_ok(m.loop_fuse.weight.grad)
 
 
 def test_optimizer_param_groups():
@@ -617,7 +622,7 @@ def test_feedback_gradient_only_through_last_pass():
     out = m(x, t, r, z, n_loops=3)
     assert seen == [False, False, True]
     out.square().mean().backward()
-    assert m.loop_embed.proj.weight.grad.abs().sum() > 0 and m.loop_fuse.weight.grad.abs().sum() > 0
+    assert grad_ok(m.loop_embed.proj.weight.grad) and grad_ok(m.loop_fuse.weight.grad)
     g_loop = {n: p.grad.clone() for n, p in m.named_parameters() if p.grad is not None}
     # same as feeding pass 3 a fixed (detached) pass-2 state: nothing flows into earlier passes
     m.zero_grad(set_to_none=True)
@@ -748,7 +753,7 @@ def test_loss_set_b_with_hq_feedback_runs():
                                                        [torch.randn(2, 16, 32)], model_tea=tea, n_loops=3, return_terms=True)
     loss.backward()
     assert log == [3, 3, 3, 3] and torch.isfinite(loss)
-    assert m.loop_embed.proj.weight.grad.abs().sum() > 0
+    assert grad_ok(m.loop_embed.proj.weight.grad)
 
 
 def test_all_configs_parse_with_new_default():
@@ -802,7 +807,7 @@ def test_autocast_bf16_all_gradients_present(mode, norm, n_loops):
         if n.endswith("bias") and n.startswith("loop_fuse"):
             continue  # bias grad is a plain sum; checked through the weight
         g = m.get_parameter(n).grad
-        assert g is not None and g.abs().sum() > 0, (mode, norm, n_loops, n)
+        assert grad_ok(g), (mode, norm, n_loops, n)
 
 
 def _cos(a, b):
@@ -852,7 +857,7 @@ def test_loss_sets_under_autocast_train_feedback(loss_set, n_loops):
     loss.float().backward()
     for n in ["loop_fuse.weight", "loop_embed.proj.weight", "blocks.1.mlp.w12.weight", "final_layer.linear.weight"]:
         g = m.get_parameter(n).grad
-        assert g is not None and g.abs().sum() > 0, (loss_set, n_loops, n)
+        assert grad_ok(g), (loss_set, n_loops, n)
 
 
 _COMPILED_PROBE = r'''
@@ -869,7 +874,7 @@ for mode, norm in [("hidden", "none"), ("hidden", "rms"), ("hq", "none"), ("both
         out.float().square().mean().backward()
         for n in [k for k in T._feedback_names(m) if k.endswith("weight")] + T._GRAD_CHECK:
             g = m.get_parameter(n).grad
-            if g is None or g.abs().sum() == 0:
+            if not T.grad_ok(g):
                 bad.append((mode, norm, n_loops, n))
 print("BAD", bad)
 sys.exit(1 if bad else 0)
@@ -936,7 +941,7 @@ def _grads(term, m, names):
 
 
 def _missing(gd):
-    return sorted(n for n, g in gd.items() if g is None or g.abs().sum() == 0)
+    return sorted(n for n, g in gd.items() if not grad_ok(g))
 
 
 def _set_c_isolated_missing(mode, norm, n_loops):
@@ -1069,3 +1074,222 @@ def test_set_c_isolated_terms_with_torch_compile_cpu(tmp_path):
     p = subprocess.run([sys.executable, "-c", _COMPILED_SET_C_PROBE], env=env, capture_output=True, text=True,
                        timeout=2400)
     assert p.returncode == 0, p.stdout[-3000:] + p.stderr[-3000:]
+
+
+def test_grad_ok_helper_rejects_none_nonfinite_and_zero():
+    assert grad_ok(torch.tensor([0.0, 1e-8]))
+    for bad in (None, torch.zeros(3), torch.tensor([1.0, float("nan")]), torch.tensor([float("nan")] * 2),
+                torch.tensor([1.0, float("inf")]), torch.tensor([-float("inf")])):
+        assert not grad_ok(bad), bad
+    # a NaN gradient from a real backward is rejected (the old "None or sum == 0" check let it pass)
+    _, m = _models()
+    x, t, r, z = _inputs()
+    out = m(x, t, r, z)
+    (out.square().mean() * float("nan")).backward()
+    g = m.x_embedder.proj.weight.grad
+    assert g is not None and not bool(g.abs().sum() == 0) and not grad_ok(g)
+
+
+# ---------------- T2: feedback-only training on a frozen backbone ----------------
+
+def test_sample_n_loops_min_depth():
+    base = [sample_n_loops(42, s, 4) for s in range(2000)]
+    # default unchanged: same as min_depth=1 and as the original formula integers(1, max + 1)
+    assert base == [sample_n_loops(42, s, 4, 1) for s in range(2000)]
+    assert base == [int(np.random.default_rng([42, s]).integers(1, 5)) for s in range(2000)]
+    m2 = [sample_n_loops(42, s, 4, 2) for s in range(2000)]
+    assert m2 == [sample_n_loops(42, s, 4, 2) for s in range(2000)] and set(m2) == {2, 3, 4}
+    counts = np.bincount(m2, minlength=5)[2:]
+    assert np.all(np.abs(counts / len(m2) - 1 / 3) < 0.04), counts
+    assert all(sample_n_loops(7, s, 3, 3) == 3 for s in range(20))
+
+
+def _cfg(**kw):
+    T = _train_mod()
+    d = dict(T.LOOPED_DEFAULTS)
+    d.update(pretrained_ckpt="preset/x.safetensors")
+    d.update(kw)
+    return SimpleNamespace(**d)
+
+
+def test_check_loop_config_fails_loudly():
+    T = _train_mod()
+    for ok in (_cfg(), _cfg(loop=True), _cfg(loop=True, loop_min_depth=2),
+               _cfg(loop=True, train_feedback_only=True, loop_min_depth=2),
+               _cfg(loop=True, train_feedback_only=True, loop_min_depth=4)):
+        T.check_loop_config(ok)
+    for bad in (_cfg(loop=True, train_feedback_only=True),                       # min depth 1
+                _cfg(loop=False, train_feedback_only=True, loop_min_depth=2),    # not looped
+                _cfg(loop=True, loop_min_depth=5),                               # min > max
+                _cfg(loop=True, loop_min_depth=0),
+                _cfg(loop=False, loop_min_depth=2),
+                _cfg(loop=True, pretrained_ckpt=T.PRETRAINED_PLACEHOLDER)):
+        with pytest.raises(ValueError):
+            T.check_loop_config(bad)
+
+
+def _frozen_setup(mode, norm="none", lr_mult=1.0):
+    """Looped student initialised from an un-looped 'control', frozen except the feedback modules,
+    with the optimizer and EMA exactly as train_vosr_distill.main builds them."""
+    import copy
+    T = _train_mod()
+    m0, _ = _models()
+    m = LightningDiT(**KW, loop_fuse=True, loop_feedback=mode, loop_state_norm=norm)
+    msg = m.load_state_dict(m0.state_dict(), strict=False)
+    T.check_strict_init(msg.missing_keys, msg.unexpected_keys, [], True, mode)
+    T.freeze_all_but_feedback(m)
+    opt = torch.optim.AdamW(T.optimizer_params(m, 1e-3, lr_mult, feedback_only=True), lr=1e-3,
+                            betas=(0.9, 0.95), weight_decay=1e-2)
+    ema = copy.deepcopy(m)
+    T.requires_grad(ema, False)
+    return T, m, opt, ema
+
+
+def _train_steps(T, m, opt, ema, loss_set, steps=4, amp=True):
+    vosr = _vosr()
+    dec, lpips_fn = _decoder_and_lpips()
+    tea = LightningDiT(**{**KW, "auxiliary_time_cond": False}).requires_grad_(False)
+    used = []
+    for step in range(steps):
+        n = sample_n_loops(42, step, 4, 2)
+        used.append(n)
+        g = torch.Generator().manual_seed(step)
+        lq, hq = torch.randn(2, 4, 8, 8, generator=g), torch.randn(2, 4, 8, 8, generator=g)
+        z, gt = [torch.randn(2, 16, 32, generator=g)], torch.rand(2, 3, 16, 16, generator=g) * 2 - 1
+        ctx = _bf16() if amp else torch.autocast("cpu", enabled=False)
+        with ctx:
+            if loss_set == "A":
+                loss, _ = vosr.loss_recon_onestep(m, lq, z, gt, lambda zl: dec(zl / 0.18215), lpips_fn, n_loops=n)
+            else:
+                loss, _ = vosr.loss_fm_distill_rcgm_improved(m, lq, hq, z, model_tea=tea, n_loops=n)
+        loss.float().backward()
+        fb_grads = {k: p.grad for k, p in m.named_parameters() if k.startswith(T.FEEDBACK_PREFIXES)}
+        assert all(grad_ok(g_) for g_ in fb_grads.values()), {k: g_ is None for k, g_ in fb_grads.items()}
+        assert all(p.grad is None for k, p in m.named_parameters() if not k.startswith(T.FEEDBACK_PREFIXES))
+        torch.nn.utils.clip_grad_norm_(m.parameters(), 1.0)
+        opt.step()
+        opt.zero_grad(set_to_none=True)
+        T.update_ema(ema, m, 0.9)
+    return used
+
+
+@pytest.mark.parametrize("mode,norm", [("hidden", "rms"), ("hq", "none"), ("both", "none")])
+@pytest.mark.parametrize("loss_set", ["A", "B"])
+def test_train_feedback_only_keeps_backbone_bit_identical(mode, norm, loss_set):
+    T, m, opt, ema = _frozen_setup(mode, norm)
+    fb = lambda k: k.startswith(T.FEEDBACK_PREFIXES)
+    # optimizer holds the feedback parameters only
+    opt_ids = {id(p) for gr in opt.param_groups for p in gr["params"]}
+    assert opt_ids == {id(p) for k, p in m.named_parameters() if fb(k)}
+    raw0 = {k: v.clone() for k, v in m.state_dict().items()}
+    ema0 = {k: v.clone() for k, v in ema.state_dict().items()}
+    x, t, r, z = _inputs_t()
+    with torch.no_grad():
+        out1_fp32 = m(x, t, r, z, n_loops=1)
+        with _bf16():
+            out1_bf16 = m(x, t, r, z, n_loops=1)
+    used = _train_steps(T, m, opt, ema, loss_set)
+    assert set(used) <= {2, 3, 4}
+    for name, sd0, sd in (("raw", raw0, m.state_dict()), ("ema", ema0, ema.state_dict())):
+        for k, v in sd.items():
+            if fb(k):
+                assert not torch.equal(v, sd0[k]), (name, k)     # feedback trained
+            else:
+                assert torch.equal(v, sd0[k]), (name, k)         # backbone bit-identical
+    with torch.no_grad():
+        assert torch.equal(m(x, t, r, z, n_loops=1), out1_fp32)
+        with _bf16():
+            assert torch.equal(m(x, t, r, z, n_loops=1), out1_bf16)
+        assert not torch.equal(m(x, t, r, z, n_loops=2), out1_fp32)
+
+
+def test_train_feedback_only_lr_mult_and_requires_grad():
+    T, m, opt, ema = _frozen_setup("both", lr_mult=3.0)
+    assert len(opt.param_groups) == 1 and opt.param_groups[0]["lr"] == pytest.approx(3e-3)
+    assert {k for k, p in m.named_parameters() if p.requires_grad} == \
+        {"loop_fuse.weight", "loop_fuse.bias", "loop_embed.proj.weight", "loop_embed.proj.bias"}
+    with pytest.raises(AssertionError):
+        T.optimizer_params(_models()[0], 1e-3, 1.0, feedback_only=True)   # un-looped model
+
+
+@pytest.mark.parametrize("mode", ["hidden", "hq", "both"])
+@pytest.mark.parametrize("n_loops", [2, 3, 4])
+@pytest.mark.parametrize("amp", [False, True])
+def test_frozen_backbone_gradient_reaches_feedback(mode, n_loops, amp):
+    T, m, _, _ = _frozen_setup(mode)
+    x, t, r, z = _inputs_t()
+    ctx = _bf16() if amp else torch.autocast("cpu", enabled=False)
+    with ctx:
+        out = m(x, t, r, z, n_loops=n_loops)
+    out.float().square().mean().backward()
+    for k, p in m.named_parameters():
+        if k.startswith(T.FEEDBACK_PREFIXES):
+            assert grad_ok(p.grad), k
+        else:
+            assert p.grad is None, k
+
+
+def test_frozen_one_pass_step_has_no_trainable_graph():
+    """Why train_feedback_only requires loop_min_depth >= 2: a 1-pass call has nothing to backprop into."""
+    T, m, _, _ = _frozen_setup("hidden")
+    x, t, r, z = _inputs_t()
+    out = m(x, t, r, z, n_loops=1)
+    assert not out.requires_grad
+    with pytest.raises(RuntimeError):
+        out.square().mean().backward()
+
+
+def _ddp_frozen_worker(rank, world, port, q):
+    import os
+    import torch.distributed as dist
+    from torch.nn.parallel import DistributedDataParallel as DDP
+    os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
+    dist.init_process_group("gloo", rank=rank, world_size=world)
+    try:
+        T, m, _, _ = _frozen_setup("both")
+        ddp = DDP(m, find_unused_parameters=True)
+        opt = torch.optim.AdamW(T.optimizer_params(ddp.module, 1e-3, 1.0, feedback_only=True), lr=1e-3)
+        sd0 = {k: v.clone() for k, v in m.state_dict().items()}
+        x, t, r, z = _inputs_t(seed=20 + rank)
+        for step in range(3):
+            opt.zero_grad(set_to_none=True)
+            ddp(x, t, r, z, n_loops=sample_n_loops(42, step, 4, 2)).square().mean().backward()
+            torch.nn.utils.clip_grad_norm_(ddp.parameters(), 1.0)
+            opt.step()
+        frozen_same = all(torch.equal(v, sd0[k]) for k, v in m.state_dict().items()
+                          if not k.startswith(T.FEEDBACK_PREFIXES))
+        w = m.loop_fuse.weight.detach().clone()
+        dist.all_reduce(w)
+        q.put((rank, frozen_same, torch.allclose(w / world, m.loop_fuse.weight), not torch.equal(w / world, sd0["loop_fuse.weight"])))
+    except Exception as e:  # noqa
+        q.put((rank, "err", repr(e)[:300], None))
+    finally:
+        dist.destroy_process_group()
+
+
+def test_ddp_train_feedback_only():
+    import torch.multiprocessing as mp
+    ctx = mp.get_context("spawn")
+    q = ctx.Queue()
+    procs = [ctx.Process(target=_ddp_frozen_worker, args=(r, 2, 29514, q)) for r in range(2)]
+    [p.start() for p in procs]
+    [p.join(180) for p in procs]
+    res = sorted(q.get(timeout=10) for _ in procs)
+    assert all(r[1] is True and r[2] is True and r[3] is True for r in res), res
+
+
+def test_frozen_configs_need_pretrained_override():
+    import yaml
+    T = _train_mod()
+    for f in ("configs/looped/A_fb_rms_frozen.yml", "configs/looped/A_fb_hq_frozen.yml"):
+        cfg = yaml.safe_load(open(f))
+        for k, v in T.LOOPED_DEFAULTS.items():
+            cfg.setdefault(k, v)
+        assert cfg["train_feedback_only"] is True and cfg["loop_min_depth"] == 2 and cfg["loop"] is True
+        with pytest.raises(ValueError, match="placeholder"):
+            T.check_loop_config(SimpleNamespace(**cfg))
+        cfg["pretrained_ckpt"] = "/mnt/sdf/hyunbin/LoopedVOSR/runs/A_c1/x/clean_weights/ema_model.safetensors"
+        T.check_loop_config(SimpleNamespace(**cfg))
+    assert yaml.safe_load(open("configs/looped/A_fb_hq_frozen.yml"))["loop_feedback"] == "hq"
+    rms = yaml.safe_load(open("configs/looped/A_fb_rms_frozen.yml"))
+    assert rms.get("loop_feedback", "hidden") == "hidden" and rms["loop_state_norm"] == "rms"

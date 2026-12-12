@@ -1,4 +1,5 @@
-"""GPU check for FB-01 (not collected by pytest; run first when GPUs return).
+"""GPU check for FB-01 (not collected by pytest; run first when GPUs return). Also covers the un-looped
+control (n_loops = 1) through the same loss terms.
 
 The released VOSR_0.5B_os student, looped in each feedback mode, trained through the REAL loss functions
 of sets A, B and C (vosr.py, the same call order as train_vosr_distill.py) inside one bf16 autocast context
@@ -102,25 +103,42 @@ def terms_for(loss_set, m, n_loops):
         return {'A': cap['A'], 'u': cap['u'], 'v': loss_b - args.u_weight * cap['u']}
 
 
+def grad_ok(g):
+    """Present: not None, every value finite, not all zero (a NaN or inf gradient fails)."""
+    return g is not None and bool(torch.isfinite(g).all()) and g.abs().sum().item() > 0
+
+
+def check(m, label, n_loops_list, extra_names):
+    out = []
+    for loss_set in ('A', 'B', 'C'):
+        for n_loops in n_loops_list:
+            terms = terms_for(loss_set, m, n_loops)
+            for term, val in terms.items():
+                names = [n for n in PREFIX + CORE + extra_names if not (term == 'v' and n.startswith('r_embedder'))]
+                gs = torch.autograd.grad(val.float(), [m.get_parameter(n) for n in names], retain_graph=True,
+                                         allow_unused=True)
+                miss = [n for n, gr in zip(names, gs) if not grad_ok(gr)]
+                print(f'{label} set {loss_set} n_loops={n_loops} term {term}: '
+                      f'{"OK" if not miss else "MISSING/NON-FINITE " + str(miss)}', flush=True)
+                out += [(label, loss_set, n_loops, term, n) for n in miss]
+            del terms
+    return out
+
+
 bad = []
+# Un-looped control (never clears the autocast cache, by design): n_loops = 1 only.
+m = build(True, args.pretrained_ckpt).train()
+bad += check(m, 'control', (1,), [])
+del m
+torch.cuda.empty_cache()
 for mode, norm in [('hidden', 'none'), ('hidden', 'rms'), ('hq', 'none'), ('both', 'none')]:
     m = build(True, args.pretrained_ckpt, loop_fuse=True, loop_feedback=mode, loop_state_norm=norm).train()
     fb = [n for n, _ in m.named_parameters() if n.startswith(('loop_fuse.', 'loop_embed.'))]
-    for loss_set in ('A', 'B', 'C'):
-        for n_loops in (2, 3, 4):
-            terms = terms_for(loss_set, m, n_loops)
-            for term, val in terms.items():
-                names = [n for n in PREFIX + CORE + fb if not (term == 'v' and n.startswith('r_embedder'))]
-                gs = torch.autograd.grad(val.float(), [m.get_parameter(n) for n in names], retain_graph=True,
-                                         allow_unused=True)
-                miss = [n for n, gr in zip(names, gs) if gr is None or gr.abs().sum().item() == 0]
-                print(f'{mode}/{norm} set {loss_set} n_loops={n_loops} term {term}: '
-                      f'{"OK" if not miss else "MISSING " + str(miss)}', flush=True)
-                bad += [(mode, norm, loss_set, n_loops, term, n) for n in miss]
-            del terms
+    bad += check(m, f'{mode}/{norm}', (2, 3, 4), fb)
     del m
     torch.cuda.empty_cache()
 if bad:
-    sys.exit(f'FAIL: {len(bad)} missing/zero gradients, e.g. {bad[:10]}')
-print('PASS: every term of sets A/B/C trains every prefix module, the mid block, the head and all feedback '
-      'parameters under bf16 autocast + torch.compile, n_loops 2-4, all feedback modes')
+    sys.exit(f'FAIL: {len(bad)} missing/zero/non-finite gradients, e.g. {bad[:10]}')
+print('PASS: every term of sets A/B/C gives finite non-zero gradients to every prefix module, the mid block and '
+      'the head (control, n_loops 1) and also to all feedback parameters (looped, every mode, n_loops 2-4), '
+      'under bf16 autocast + torch.compile')

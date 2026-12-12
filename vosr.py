@@ -10,10 +10,10 @@ def _beta_ratio(size, alpha: float, beta: float, device="cpu"):
     return D.Beta(alpha, beta).sample(size).to(device)
 
 
-def sample_n_loops(seed, step, max_depth):
-    """Loop count for one optimizer step: uniform on 1..max_depth, seeded by (seed, step) only.
+def sample_n_loops(seed, step, max_depth, min_depth=1):
+    """Loop count for one optimizer step: uniform on min_depth..max_depth, seeded by (seed, step) only.
     Uses its own generator, so it never touches the global python/numpy/torch RNG."""
-    return int(np.random.default_rng([int(seed), int(step)]).integers(1, int(max_depth) + 1))
+    return int(np.random.default_rng([int(seed), int(step)]).integers(int(min_depth), int(max_depth) + 1))
 
 
 def stopgrad(x):
