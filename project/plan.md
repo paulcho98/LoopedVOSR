@@ -487,3 +487,43 @@ Additions to the runbook in 11.14:
 - `A_loop_rms_bp2` (two gradient-carrying passes, 2 images per card): measure memory on its first steps.
 - Tracking at each 1000-step checkpoint adds `--diagnostics` (one-step) and `--n_loops 1 2 4 8 16` on the 300-image subset; `python -m looped_eval.analyze` for the paired gains.
 - At step 5000: `--export_images` (seed 0) for 1, 2, 4, 8 passes, then the spotting runner for both spotters and the region recogniser, then `python -m looped_eval.ocr_analyze`.
+
+### 11.18 Pickup by a new session; borrowed-GPU and checkpoint rulings; run-time scripts (2026-12-12, 17:15–18:25 KST)
+
+Nothing ran on a GPU. Lipforcing still holds all eight cards; its all-clear is expected about Sun 2026-12-13 02:30–03:00 KST.
+
+**User rulings (2026-12-12, about 18:00 KST)**
+
+- **Borrowed GPUs.** Our runs have no priority at all; preemption by another user of the machine is likely. If another user's process lands on a card we hold, yield it at once and do not restage the run. Read as: the preempted run is never relaunched anywhere; its checkpoints so far are kept and evaluated; the taken card is off-limits until its user leaves; the run's other cards return to the queue.
+- **Layout.** Four cards per run, two runs at a time on all eight (confirmed after I offered two cards per run with two cards left free).
+- **Checkpoints.** As runs progress, delete every optimizer/resume state except the latest; older 1000-step checkpoints keep `clean_weights/`; older in-between checkpoints are deleted. With this a finished 5,000-step run holds about 28 GB instead of 60 GB, so the eleven pilot runs fit in the 539 GB free on `/mnt/sdf`.
+
+**Consequences for the pilot**
+
+- A preempted arm is lost from that point on. If the fresh control is preempted, the arms paired with it are compared at its last 1000-step checkpoint, and the frozen-backbone runs start from that checkpoint instead of step 5000. Any such case is marked in the results.
+- Set A at 4 images per card peaks at 40 GB of 48 GB, so a tracking evaluation cannot share a training card. With two 4-card runs no card is free: the 1000-step tracking evaluations of a wave run in the gap after it, on all eight cards.
+- Lipforcing asked that nothing more be added to `/mnt/sde` after its all-clear. Temp files and run-time logs go to `/mnt/sdf/hyunbin/LoopedVOSR/{.tmp,logs}`.
+
+**Run-time scripts** (bash, `project/scripts/`; CPU tests in `project/scripts/tests/`, all passing)
+
+| Script | What it does |
+|---|---|
+| `prune_ckpts.sh` | The checkpoint rule above. Deletes by explicit name; never touches the latest complete checkpoint, a checkpoint still open in a process, or `smoke_*` runs. |
+| `yield_watch.sh`, `release_gpus.sh`, `ours.sh` | Polls every 3 seconds; when a process that is not ours is on a card with one of ours, kills our job's whole session on that card and logs the event. Ours means: carries `LOOPEDVOSR_JOB=1`, or runs from the project's Python environment. |
+| `pilot/launch_train.sh`, `gpu_checks.sh`, `track_eval.sh`, `track_wave.sh`, `gpu_job.sh` | Start GPU jobs with the marker, only while the watcher's heartbeat is fresh. Per-card checks and evaluation workers each run in their own session. |
+| `pilot/wait_runs.sh` | Reports when runs reach a step or a complete checkpoint, stall, are yielded, or the watcher dies. |
+
+**Review (Codex `gpt-5.6-sol`, xhigh, infrastructure depth, 2 rounds).** Prompts and outputs: `reviews/gate2_infra_r{1,2}_*`. CPU tests of 471 Python cases were rerun at pickup and pass.
+
+- Round 1 on `d0efde2`: the cleaner was found sound. Eight findings, all accepted and fixed in `3590b46`:
+  - INF-01: the watcher's heartbeat stayed fresh while `nvidia-smi` failed. Now touched only after a successful poll.
+  - INF-02: a yield needed two consecutive polls, so a short-lived process was missed. Now the first poll yields, after re-checking both sides.
+  - INF-03: per-card checks and evaluation workers shared one session, so one yield killed all cards. Now one session per card.
+  - INF-04: `wait_runs.sh log 5000` could never fire (the step log is 0-based). Fixed.
+  - INF-05: a checkpoint with a stalled writer could be reported complete. Now also requires that no process has it open.
+  - INF-06: a yield between launch and the waiter's start was missed. The launch now records a cursor.
+  - INF-07: caller overrides could replace `checkpointing_steps` or `output_dir`. Now refused.
+  - INF-08: one-card launches bypassed `torchrun`. Now always `torchrun`.
+- Round 2 on `3590b46`: seven closed; INF-02 had one remaining race (the other process exiting between two reads in the re-check). Fixed in `b379e7b` with the reviewer's one-line fix; tests rerun; no third round (cap of two for infrastructure).
+- Noted, not fixed: if an evaluation worker is between two jobs at the instant of a yield, it can start its next job on the yielded card. The watcher's next poll, 3 seconds later, kills it.
+
