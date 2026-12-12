@@ -7,6 +7,7 @@
 set -u
 HERE=$(dirname "$(readlink -f "$0")")
 . "$HERE/env.sh"
+export LOOPEDVOSR_JOB=1   # marks this job and its children as ours (project/scripts/ours.sh)
 [ $# -ge 2 ] || { echo "usage: $0 <jobs-file> <gpu> [<gpu> ...]"; exit 2; }
 JOBS=$1; shift
 Q=$LOGS/track/queue_$(TZ=Asia/Seoul date +%m%d_%H%M%S).txt; mkdir -p "$LOGS/track"

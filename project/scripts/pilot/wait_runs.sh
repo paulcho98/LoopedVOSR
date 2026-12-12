@@ -6,10 +6,15 @@
 # Lines printed:
 #   REACHED <mode> <N>: <run>=<last step> ...
 #   STALLED <run> last_step=<n> (no step logged for 15 minutes; crash or hang)
-#   FOREIGN_GPU_PROCESS <pid> <cmd>   (a process that is not LoopedVOSR's holds GPU memory)
+#   YIELD_EVENT <newest YIELD line of $LOGS/yield_events.log>   (yield_watch.sh killed one of our jobs)
+# Exit codes: REACHED 0, STALLED 1, YIELD_EVENT 4. Polls every 30 seconds.
 set -u
 . "$(dirname "$(readlink -f "$0")")/env.sh"
+LOGS=${LOGS_OVERRIDE:-$LOGS}   # tests
 MODE=$1; N=$2; shift 2
+EV=$LOGS/yield_events.log
+ev_size() { stat -c %s "$EV" 2>/dev/null || echo 0; }
+EV0=$(ev_size)
 last_step() {  # last step in a run's step log, or -1
   local f; f=$(run_dir "$1")/step_log.jsonl
   [ -s "$f" ] && tail -n 1 "$f" | sed -n 's/.*"step": *\([0-9]*\).*/\1/p' || echo -1
@@ -40,9 +45,8 @@ while true; do
     if [ "$MODE" = log ] && [ "$s" -ge "$N" ]; then continue; fi
     [ "$(log_age "$r")" -gt 900 ] && { echo "STALLED $r last_step=$s"; exit 1; }
   done
-  for pid in $(nvidia-smi --query-compute-apps=pid --format=csv,noheader 2>/dev/null); do
-    cmd=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null)
-    case "$cmd" in ""|*/mnt/sde/hyunbin/LoopedVOSR/env/bin/*) ;; *) echo "FOREIGN_GPU_PROCESS $pid ${cmd:0:160}"; exit 3 ;; esac
-  done
-  sleep 60
+  if [ "$(ev_size)" -gt "$EV0" ]; then
+    echo "YIELD_EVENT $(grep 'YIELD gpu=' "$EV" | tail -n 1 | cut -c1-400)"; exit 4
+  fi
+  sleep 30
 done
