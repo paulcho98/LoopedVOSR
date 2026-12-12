@@ -11,7 +11,8 @@ experiment. `git diff upstream-base` shows everything that was added or changed.
 
 | Path | What |
 |---|---|
-| `project/plan.md` | The experiment plan and running log. Section 11 holds decisions, measurements, review logs and the runbook; it overrides the earlier sections where they conflict. Start here. |
+| `project/HANDOFF.md` | Current state, standing rules and the next steps. Start here. |
+| `project/plan.md` | The experiment plan and running log. Section 11 holds decisions, measurements, review logs and the runbook; it overrides the earlier sections where they conflict. |
 | `project/reviews/` | Cross-family code review prompts and outputs for every round, and diff snapshots of reviewed states. |
 | `project/scripts/` | Operational scripts for the shared GPU server: releasing GPUs, pruning checkpoints, the evaluation queues of the first try-runs. |
 | `models/lightningdit.py`, `vosr.py`, `train_vosr_distill.py` | Upstream files modified for the loop, the loss sets and the training options. Defaults reproduce upstream behaviour. |

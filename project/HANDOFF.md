@@ -1,0 +1,108 @@
+# Looped VOSR — handoff
+
+Read this first. Then `project/plan.md` section 11 (11.11 onward for results, 11.13 for the gradient bug, 11.16–11.17 for the current design and protocol). The newest block here is the authoritative current state; older blocks go below it.
+
+---
+
+## State at Sat 2026-12-12 16:40 KST
+
+**Nothing of ours is running on any GPU, and nothing may start until the `lipforcing` session sends its all-clear** (expected Sun 2026-12-13, 10:00–12:00 KST). The code is complete, reviewed and pushed. No valid result about looping exists yet.
+
+### What is established
+
+- The released student `VOSR_0.5B_os` reproduces the paper on RealSR and ScreenSR with **AdaIN colour fix, light decoder, PSNR/SSIM on Y of BT.601 YCbCr**. These settings are locked for every evaluation (plan 11.7).
+- Fine-tuning alone (loss set A on SA-Text) moves the released student from PSNR 22.95 / LPIPS 0.254 to about 24.8 / 0.21 on 300 SA-Text lv2 images within 500–1,500 steps. This is the control `A_c1` and it is valid.
+- The two looped try-runs of 2026-12-11 are **invalid** (feedback layer trained only on 2-pass steps, plan 11.13). Their checkpoints are deleted; logs and evaluations are kept under `*_tryrun_gradbug` names.
+- Stage 0 on the released student: output forms in the last 4–5 of 28 blocks; student within 0.3–0.6 dB of its 25-step teacher (little headroom for set B); more sampling steps make it worse.
+
+### What exists on disk
+
+| Thing | Where |
+|---|---|
+| Repository (this tree) | `/mnt/sde/hyunbin/LoopedVOSR/VOSR`, branch `looped`, pushed to `main` and `wip` of `git@github.com-paulcho:paulcho98/LoopedVOSR.git` (private), all at `03ed324` plus this file |
+| Pristine upstream checkout | `/mnt/sde/hyunbin/LoopedVOSR/VOSR_upstream` (worktree at `upstream-base`, VOSR `516f292`) |
+| Python environment | `/mnt/sde/hyunbin/LoopedVOSR/env/bin/python` (uv venv, VOSR's pinned requirements, basicsr import patched) |
+| Model weights | `VOSR/preset/ckpts/` (student, teacher, SD2.1 VAE, light decoder, DINOv2, pyiqa and VGG weights) |
+| Training data | `/mnt/nvme1n1/unit_dataset/satext/train` (105,328 images); list at `/mnt/sde/hyunbin/LoopedVOSR/data/satext_train_list.txt` |
+| Benchmarks | plan 11.1 (SA-Text lv1–3, Real-Text, RealSR, ScreenSR) |
+| Run outputs | `/mnt/sdf/hyunbin/LoopedVOSR/runs/` — `A_c1` (control, stopped at step 1936, checkpoints 1000 and 1500, 2-GPU layout, resumed twice, unpaired) |
+| Evaluation outputs | `/mnt/sdf/hyunbin/LoopedVOSR/eval/` (try-run results are legacy units without manifests) |
+| TAIR OCR setup (the user's, do not modify) | `/mnt/nvme1n1/hyunbin/TAIR_eval` (also reachable as `/mnt/dataset1/hyunbin/TAIR_eval` through a symlink created 2026-12-12); envs `TESTR_tair`, `abcnet_tair` |
+| Review prompts and outputs | `project/reviews/` |
+| Still running | `prune_ckpts.sh watch 120` (PID 3372497, CPU only): deletes a step-ending-in-500 checkpoint once the next 1000-step one is complete. Harmless; `kill 3372497` stops it; restart with `setsid nohup ./prune_ckpts.sh watch 120 >> logs/prune.log 2>&1 &` from `/mnt/sde/hyunbin/LoopedVOSR` |
+
+The old paths `/mnt/sde/hyunbin/LoopedVOSR/{plan.md,reviews,release_gpus.sh,prune_ckpts.sh}` are symlinks into `VOSR/project/`.
+
+### Standing rules (all from the user)
+
+1. **`lipforcing` has full priority on GPUs and storage, always.** It is another Claude session of the same user (`ListAgents`, then `SendMessage` to `lipforcing`). Before any GPU launch: confirm the cards are empty, tell it which cards you take and for how long. When it asks for a card: `/mnt/sde/hyunbin/LoopedVOSR/release_gpus.sh <indices|all>`, check `nvidia-smi`, and reply with a one-line confirmation that those cards show no processes; it launches only after that. On first contact after this handoff, tell it this session's name, since it will address its all-clear to `looped_sr`.
+2. **GPUs:** when lipforcing does not need them, use all eight. Give one run several GPUs to finish it faster in preference to many runs in parallel. Never put a job on a card that has someone else's process.
+3. **Disk:** `/mnt/sde` is nearly full; keep LoopedVOSR there under 35 GB (now 21 GB) and write only code and small logs. All run outputs, checkpoints and evaluation outputs go to `/mnt/sdf/hyunbin/LoopedVOSR/`. The root disk, `/tmp` and home are 100% full: always export `TMPDIR=/mnt/sde/hyunbin/LoopedVOSR/.tmp`, and keep caches under `/mnt/sde/hyunbin/LoopedVOSR`. Host RAM: stay under about 100 GB while lipforcing trains.
+4. **Checkpoints:** save every 500 steps (`--set checkpointing_steps=500`), keep only the 1000-step ones (the pruner does this). Evaluate only 1000-step checkpoints.
+5. **Deleting:** recursive `rm` is blocked by the user's settings. Delete by explicit file name and `rmdir`, after listing the targets, and ask first for anything not already covered by rule 4.
+6. **Git:** repo-local identity `paulcho98`; push through the SSH alias `github.com-paulcho`. The machine's global git identity and `gh` logins belong to other people: never use `gh`, and fetch public repos with `-c credential.helper= -c credential.https://github.com.helper=`. No attribution trailers. Commit each reviewed change as its own commit; `main` holds reviewed work, `wip` backs up everything.
+7. **Process (from `~/.claude` profile D):** this session (Fable) plans and arbitrates; nontrivial code goes to an Opus subagent; Codex reviews before the code runs. What worked here: one commit per piece, a review prompt file under `project/reviews/` naming that commit, dispatched with `setsid nohup env CODEX_HOME=/mnt/nvme1n1/hyunbin/codex_hb codex exec -m gpt-5.6-sol -c model_reasoning_effort="xhigh" -s read-only --skip-git-repo-check - < PROMPT > OUT 2>&1 &` from `/mnt/sde/hyunbin/LoopedVOSR`, plus a background waiter that greps OUT for a line starting with a verdict token unique to that round. Write prompt files with the file-writing tool, not a shell heredoc: a shell hook rejects commands whose text contains words such as "truncate". Treat findings as evidence: verify, fix real ones, rebut wrong ones. Do not spend rounds on hardening against tampering or files changing mid-run (user feedback).
+8. **Reporting:** the user asked for a report after the pilot, or earlier if a stop rule fires (plan 8, as amended in 11.4). Mark anything from an unreviewed or interrupted run as such.
+
+### Decisions already made by the user (do not re-ask)
+
+- Training data: SA-Text train with VOSR's own on-the-fly degradation.
+- Deciding benchmarks: SA-Text lv1–3 and Real-Text; RealSR and ScreenSR secondary; seven image metrics; three noise seeds.
+- OCR: secondary analysis only, outside the decision rule. Spotting with the TAIR protocol (TESTR and ABCNet v2), headline end-to-end F without lexicon plus detection F; for TESTR on Real-Text report the protocol's number (headline) and the one restricted to the 847 images. Recognition inside ground-truth regions with ABCNet v2's recogniser.
+- The design changes from the external review (plan 11.16): frozen-control-plus-feedback is the central experiment; two-pass gradient is an ablation; HQ − LQ residual feedback, feedback shuffling and the observation-consistency analysis are deferred.
+
+### Next steps, in order, once lipforcing gives the all-clear
+
+All commands run from `/mnt/sde/hyunbin/LoopedVOSR/VOSR` with:
+
+```bash
+export PYTHONPATH=. TMPDIR=/mnt/sde/hyunbin/LoopedVOSR/.tmp HF_HUB_DISABLE_IMPLICIT_TOKEN=1 \
+       TORCH_HOME=$PWD/preset/ckpts/torch_cache HF_HOME=/mnt/sde/hyunbin/LoopedVOSR/.hf_cache WANDB_MODE=disabled
+PY=/mnt/sde/hyunbin/LoopedVOSR/env/bin
+```
+
+1. **Coordinate.** Confirm all cards are empty, message `lipforcing` (rule 1).
+2. **GPU checks, one card, about 10 minutes. All must pass before any looped run.** None of these has ever run on a GPU.
+   - `CUDA_VISIBLE_DEVICES=<g> $PY/python tests/gpu_feedback_grad_check.py` (gradient fix on CUDA with compile on; looped modes and the un-looped control; sets A, B, C)
+   - `CUDA_VISIBLE_DEVICES=<g> $PY/python tests/gpu_zero_fuse_equiv.py` (zero-feedback equivalence in every mode)
+   - `CUDA_VISIBLE_DEVICES=<g> $PY/python stage0/assert_equivalence.py --loop_feedback hq` and again with `both`
+   - a few steps of `A_loop_hq` and of `A_loop_rms_bp2` on one card with `TORCH_LOGS=recompiles` (`--set max_train_steps=20 train_batch_size=<per-card> gradient_accumulation_steps=<32/per-card> output_dir=/mnt/sdf/hyunbin/LoopedVOSR/runs/smoke_<name>`): no recompile-limit hit; note step time and peak memory (set A fits 4 images per card with one gradient pass; the two-pass config uses 2).
+3. **Set A stage.** Four cards per run, same seed, uninterrupted, so each looped arm is paired with the fresh control (a resumed run loses pairing; `resume_events.jsonl` records resumes). Launch:
+   `CUDA_VISIBLE_DEVICES=a,b,c,d setsid nohup $PY/torchrun --nproc_per_node=4 --master_port <unique, not 29500> train_vosr_distill.py --config configs/looped/<name>.yml --set checkpointing_steps=500 > /mnt/sdf/hyunbin/LoopedVOSR/runs/<name>/launch.log 2>&1 &`
+   Do not trust `$!` after `setsid`; find the rank PIDs with `nvidia-smi`. To resume, rerun the identical command.
+   - Wave 1: `A_c1` into a NEW output folder (`--set output_dir=/mnt/sdf/hyunbin/LoopedVOSR/runs/A_c1_pilot`; the existing `runs/A_c1` is the unpaired try-run) and `A_loop_rms`.
+   - Wave 2: `A_loop_hq` and `A_loop` (plain).
+   - Wave 3, after the fresh control reaches step 5000: `A_fb_rms_frozen` and `A_fb_hq_frozen`, each with `--set pretrained_ckpt=<A_c1_pilot run dir>/checkpoints/checkpoint-00005000/clean_weights/ema_model.safetensors`.
+   - Wave 4: `A_loop_rms_bp2`; `A_loop_rms_lr3` if cards are free.
+   About 3.5 hours per pair at 5,000 steps (measured: about 2.4–2.7 s per step on four cards for set A).
+4. **Tracking at each 1000-step checkpoint** (300 SA-Text lv2 images, both raw and EMA weights):
+   `CUDA_VISIBLE_DEVICES=<g> $PY/python eval_looped.py --ckpt <run>/ldit_distill_* --step <N> --weights raw --datasets satext_lv2 --seeds 0 --n_steps 1 --n_loops 1 2 4 8 16 --color_fix adain --out_dir /mnt/sdf/hyunbin/LoopedVOSR/eval --nr_extra_seed -1 --limit 300 --diagnostics`
+   (`--ckpt` is the inner `ldit_distill_*` folder that holds `args.json`; controls take `--n_loops 1` and no `--diagnostics`; frozen runs add `--assert_same_backbone <control ckpt dir> --backbone_step 5000 --backbone_weights ema`.) Then `python -m looped_eval.analyze --tag <tag> [--control <control tag>] --datasets satext_lv2 --seeds 0`. Watch three things: the per-interval gains (1→2, 2→4, 4→8, 8→16), the correction diagnostics `r`, `a`, `G`, and the feedback magnitude `rho`. Extend a pair beyond 5,000 steps only if these are still rising.
+5. **At step 5000:** the locked full protocol (four deciding sets, seeds 0 1 2, defaults of `eval_looped.py`), then `--export_images` for seed 0 at 1, 2, 4, 8 passes and the OCR runners:
+   - spotting: `python -m looped_eval.ocr_tair` for `testr` and `abcnet` (never two jobs of one spotter in the same output folder);
+   - **first** run the region recogniser's agreement gate on a full SA-Text level and on Real-Text: `python -m looped_eval.ocr_abcnet --images <unit>_export --dataset <ds> --gpu <g> --out <dir> --agreement_with <abcnet spotting result.json>`; it exits non-zero if agreement on matched instances is below 0.80 or the region reader is right on fewer than 0.90 of the instances the protocol read correctly. Use no region number before it passes;
+   - `python -m looped_eval.ocr_analyze --a <1-pass result> --b <K-pass result>`.
+   This will be the first end-to-end run of both OCR runners; check `--help` of each for exact options.
+6. **Choose the feedback variant** for loss sets B and C from the set A stage, then `B_c1`, `B_loop`, `C_c1`, `C_loop` (per card: B 8 images, C 2 with accumulation; step times in plan 11.8 and the implementer's table in `reviews/`).
+7. **Redo with reviewed code before quoting:** `stage0/teacher_gap.py` (default weak strength is now 0.1), `stage0/block_probe.py` (with adain), and the released student on Real-Text and SA-Text lv3 (`--accept_legacy` for the units already written).
+8. **Report to the user** after the pilot.
+
+### Tests (CPU, no GPU needed)
+
+```bash
+cd /mnt/sde/hyunbin/LoopedVOSR/VOSR
+CUDA_VISIBLE_DEVICES="" TORCHDYNAMO_DISABLE=1 OMP_NUM_THREADS=8 PYTHONPATH=. ../env/bin/python -m pytest -q -p no:cacheprovider \
+  tests/test_looped.py tests/test_eval_core.py tests/test_eval_mech.py tests/test_eval_ocr.py tests/test_eval_abcnet.py
+```
+
+Last results: `test_looped.py` 353 passed; the four evaluation files 118 passed plus the later additions.
+
+### Things a new session should know that are easy to miss
+
+- The Opus implementer threads of the previous session do not survive; brief new ones from the code, the tests and this file.
+- `train_batch_size` in the configs is the GLOBAL batch per micro-step (divided by the number of processes). The global batch of 32 comes from per-card batch × cards × accumulation.
+- `torch.compile` must stay on: with it disabled the looped set B runs out of memory at 8 per card.
+- Correction diagnostics are valid for one-step sampling only (`--diagnostics` refuses anything else).
+- ABCNet v2 region reads on CPU are smoke tests only (its CPU sampling code omits a half-pixel shift the CUDA path applies).
+- A looped model clears the autocast cache at the start of each gradient call and before its first gradient-carrying pass; the un-looped control never does and is bit-identical to upstream. Any new parametrised module used inside the loop must be covered by the autocast gradient tests.
+- Before making the repository public: add change notices to the three modified upstream files (Apache-2.0) and remove server paths and scheduling notes from `plan.md` and the review transcripts. The repository was briefly public on 2026-12-12.

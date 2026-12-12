@@ -1,5 +1,7 @@
 # Looped VOSR: experiment plan
 
+> **Current state and next steps are in `project/HANDOFF.md`; read that first.** Sections 1–10 below are the original brief of 2026-12-11. Section 11 records every later decision, measurement, review and change, and overrides the earlier sections where they conflict.
+
 Written 2026-12-11 as a brief for an implementing agent. Verify the items in section 9 before building anything.
 
 ## 1. Goal
