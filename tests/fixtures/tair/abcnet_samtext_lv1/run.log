@@ -1,0 +1,19 @@
+[07/13 02:19:52] detectron2 INFO: Command line arguments: Namespace(config_file='configs/BAText/SAM_text_test/ABCNETv2_R_50_TotalText_lexicon.yaml', resume=False, eval_only=True, num_gpus=1, num_machines=1, machine_rank=0, dist_url='tcp://127.0.0.1:50153', opts=['DATASETS.TEST', "('samtext_lv1_wacv27_stage2__FINAL-qwen3vl-prompt__cfg1',)", 'OUTPUT_DIR', './outputs/samtext_lv1_lexicon/wacv27_stage2__FINAL-qwen3vl-prompt__cfg1', 'TEST.USE_LEXICON', 'True'])
+[07/13 02:19:52] detectron2 INFO: Contents of args.config_file=configs/BAText/SAM_text_test/ABCNETv2_R_50_TotalText_lexicon.yaml:
+OUTPUT_DIR: ./outputs/samtext_lv1_lexicon/wacv27_stage2__FINAL-qwen3vl-prompt__cfg1
+[07/13 02:19:52] detectron2 INFO: Full config saved to ./outputs/samtext_lv1_lexicon/wacv27_stage2__FINAL-qwen3vl-prompt__cfg1/config.yaml
+[07/13 02:19:56] d2.evaluation.evaluator INFO: Start inference on 1000 batches
+[07/13 02:20:56] d2.evaluation.evaluator INFO: Total inference time: 0:00:59.238287 (0.059536 s / iter per device, on 1 devices)
+[07/13 02:20:56] adet.evaluation.text_evaluation_all INFO: Saving results to ./outputs/samtext_lv1_lexicon/wacv27_stage2__FINAL-qwen3vl-prompt__cfg1/inference/text_results.json
+[07/13 02:20:56] adet.evaluation.text_evaluation_all INFO: Loading FULL lexicon for samtext_lv1_wacv27_stage2__FINAL-qwen3vl-prompt__cfg1 (EVAL_TYPE: 1)
+[07/13 02:21:00] adet.evaluation.text_evaluation_all INFO: Overall Average NED (instance-level): 0.6619
+[07/13 02:21:00] adet.evaluation.text_evaluation_all INFO: Overall Average NED (per-image-level): 0.4811
+[07/13 02:21:00] d2.evaluation.testing INFO: copypaste: Task: DETECTION_ONLY_RESULTS
+[07/13 02:21:00] d2.evaluation.testing INFO: copypaste: precision,recall,hmean
+[07/13 02:21:00] d2.evaluation.testing INFO: copypaste: 0.8567,0.5530,0.6722
+[07/13 02:21:00] d2.evaluation.testing INFO: copypaste: Task: None-E2E_RESULTS
+[07/13 02:21:00] d2.evaluation.testing INFO: copypaste: precision,recall,hmean
+[07/13 02:21:00] d2.evaluation.testing INFO: copypaste: 0.3912,0.2525,0.3069
+[07/13 02:21:00] d2.evaluation.testing INFO: copypaste: Task: Generic-E2E_RESULTS
+[07/13 02:21:00] d2.evaluation.testing INFO: copypaste: precision,recall,hmean
+[07/13 02:21:00] d2.evaluation.testing INFO: copypaste: 0.0758,0.0490,0.0595

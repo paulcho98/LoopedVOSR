@@ -1,0 +1,10 @@
+[07/13 02:15:24] d2.evaluation.evaluator INFO: Start inference on 1000 images
+[07/13 02:16:53] d2.evaluation.evaluator INFO: Total inference time: 0:01:28.088947 (0.088532 s / img per device, on 1 devices)
+[07/13 02:16:54] adet.evaluation.text_evaluation INFO: Overall Average NED (instance-level): 0.7000
+[07/13 02:16:54] adet.evaluation.text_evaluation INFO: Overall Average NED (per-image-level): 0.4831
+[07/13 02:16:54] d2.evaluation.testing INFO: copypaste: Task: E2E_RESULTS
+[07/13 02:16:54] d2.evaluation.testing INFO: copypaste: precision,recall,hmean
+[07/13 02:16:54] d2.evaluation.testing INFO: copypaste: 0.4244,0.2520,0.3163
+[07/13 02:16:54] d2.evaluation.testing INFO: copypaste: Task: DETECTION_ONLY_RESULTS
+[07/13 02:16:54] d2.evaluation.testing INFO: copypaste: precision,recall,hmean
+[07/13 02:16:54] d2.evaluation.testing INFO: copypaste: 0.8771,0.5209,0.6536

@@ -1,0 +1,4 @@
+sample,precision,recall,hmean,det_only_precision,det_only_recall,det_only_hmean,avg_ned,num_gt_care,num_det_care,detCorrect,detOnlyCorrect
+sa_827563_crop_0,0.0,0.0,0,0.0,0.0,0,0.0,2,2,0,0
+sa_827622_crop_0,0.0,0.0,0,0.0,0.0,0,0.0,1,1,0,0
+sa_828073_crop_1,0.0,0.0,0,1.0,1.0,1.0,0.16666666666666663,1,1,0,1

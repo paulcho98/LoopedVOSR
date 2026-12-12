@@ -29,6 +29,7 @@ from looped_eval.noise import batch_noise, __doc__ as NOISE_DOC
 from looped_eval.metrics import Metrics, EVERY_SEED, FIRST_SEED_ONLY
 from looped_eval.mech import per_image_records, pixel_records, flat_values, mean_structure
 from looped_eval.text_regions import ANNOTATIONS, instances_for, polygon_mask, token_coverage
+from looped_eval.ocr_tair import TAIR_DATASETS, expected_files
 
 
 def unit_name(seed, n_steps, n_loops, cf, limit=None):
@@ -65,9 +66,9 @@ MANIFEST_VERSION = 2
 # it on a finished unit would otherwise silently save nothing.
 COMPARED = ['weights_sha256', 'args_json_sha256', 'dataset', 'pairs_sha256', 'n_images', 'scale',
             'limit', 'seed', 'n_steps', 'n_loops', 'color_fix', 'metrics', 'diagnostics', 'noise',
-            'batch_size', 'save_images', 'pixel_diagnostics', 'annotations_sha256']
+            'batch_size', 'save_images', 'pixel_diagnostics', 'annotations_sha256', 'export_images']
 # Value assumed for a compared key that an older manifest does not have.
-MANIFEST_DEFAULTS = {'pixel_diagnostics': 0, 'annotations_sha256': None}
+MANIFEST_DEFAULTS = {'pixel_diagnostics': 0, 'annotations_sha256': None, 'export_images': False}
 # 'diagnostics' in the manifest: False, or the version of the diagnostic record set. Version 1
 # (recorded as True) had rel_dh/rel_du only; version 2 added looped_eval.mech's records; version 3
 # splits the latent correction statistics into all/text/nontext. A unit of an older version asked
@@ -91,6 +92,7 @@ def unit_manifest(a, weight_path, args_json, dataset, pairs, scale, seed, n_step
                                                                        and dataset in ANNOTATIONS) else None),
         'noise': NOISE_DOC.strip(),
         'batch_size': a.batch_size, 'save_images': a.save_images if seed == 0 else 0,
+        'export_images': bool(a.export_images and seed == 0),
         'backbone_check': a.backbone_check,  # recorded, not compared (does not change outputs)
     }
 
@@ -161,6 +163,30 @@ def diagnostic_records(pipe, a, dataset, batch, idx, diag, hq_u8):
     return recs
 
 
+def start_export(out_base, name):
+    """Export directory for a unit's full image set, written as <name>_export.partial and renamed when
+    complete, so an interrupted export never looks finished."""
+    final = os.path.join(out_base, name + '_export')
+    if os.path.exists(final):
+        raise SystemExit(f'{final} exists but its unit is not finished; move it away first')
+    os.makedirs(final + '.partial', exist_ok=True)
+    return final + '.partial'
+
+
+def finish_export(partial, dataset, stems):
+    """Checks the exported names against what the TAIR coco json lists (all of them for a full unit,
+    a subset with --limit), then renames the directory into place."""
+    have = sorted(os.listdir(partial))
+    assert have == sorted(s + '.png' for s in stems), f'{partial}: unexpected export contents'
+    if dataset in TAIR_DATASETS:
+        expected = expected_files(dataset)
+        assert set(have) <= set(expected), f'{partial}: names not in the TAIR coco json'
+        assert len(stems) < len(expected) or have == expected, f'{partial}: export incomplete vs coco json'
+    final = partial[:-len('.partial')]
+    os.replace(partial, final)
+    return final
+
+
 def mean(xs):
     return float(np.mean(xs)) if len(xs) else None
 
@@ -181,6 +207,9 @@ def parse():
     p.add_argument('--batch_size', type=int, default=8)
     p.add_argument('--device', default='cuda')
     p.add_argument('--save_images', type=int, default=16, help='save first N outputs per unit (seed 0 only)')
+    p.add_argument('--export_images', action='store_true',
+                   help='seed 0 only: write ALL outputs of each unit as PNG, named as the TAIR ground-truth coco '
+                        'json expects (<stem>.png), into <unit>_export/ (for looped_eval.ocr_tair)')
     p.add_argument('--nr_extra_seed', type=int, default=None,
                    help='NIQE and MANIQA are computed only for this seed; default: first of --seeds; '
                         '-1: never; any other value must be in --seeds')
@@ -219,6 +248,7 @@ def run_config(pipe, metrics, a, tag, dataset, pairs, scale, seed, n_steps, n_lo
     metric_names = EVERY_SEED + (FIRST_SEED_ONLY if seed == a.nr_extra_seed else [])
     rows = {cf: [] for cf in cfs}
     diag_recs = []
+    export_dir = {cf: start_export(out_base, names[cf]) for cf in cfs} if (a.export_images and seed == 0) else None
     t_model, t_model_warm, peak = 0.0, 0.0, 0
     resident = torch.cuda.memory_allocated() if torch.cuda.is_available() else 0
     for b0 in range(0, len(pairs), a.batch_size):
@@ -253,6 +283,8 @@ def run_config(pipe, metrics, a, tag, dataset, pairs, scale, seed, n_steps, n_lo
             for k, (stem, _, _) in enumerate(batch):
                 rows[cf].append({'index': idx[k], 'stem': stem, **{m: sc[m][k] for m in metric_names},
                                  **(recs[k] if recs else {})})
+                if export_dir:
+                    Image.fromarray(fixed[k]).save(os.path.join(export_dir[cf], stem + '.png'))
                 if seed == 0 and idx[k] < a.save_images:
                     d = os.path.join(out_base, names[cf] + '_images')
                     os.makedirs(d, exist_ok=True)
@@ -286,6 +318,8 @@ def run_config(pipe, metrics, a, tag, dataset, pairs, scale, seed, n_steps, n_lo
             if pix:
                 summary['diagnostics']['pixel'] = mean_structure(pix)
         os.makedirs(out_base, exist_ok=True)
+        if export_dir:
+            summary['export_dir'] = finish_export(export_dir[cf], dataset, [p[0] for p in pairs])
         atomic_write(os.path.join(out_base, names[cf] + '.jsonl'),
                      ''.join(json.dumps(r, allow_nan=False) + '\n' for r in rows[cf]))
         atomic_write(os.path.join(out_base, names[cf] + '.summary.json'),
