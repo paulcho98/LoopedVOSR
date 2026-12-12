@@ -6,7 +6,7 @@ from collections import OrderedDict
 from tqdm import tqdm
 from models.lightningdit import LightningDiT
 from pathlib import Path
-from vosr import VOSR
+from vosr import VOSR, sample_n_loops
 from datasets import load_dataset
 from dataloaders.realsr_dataset import TxtPairDataset
 import gc
@@ -17,7 +17,7 @@ from torch.utils.data import DataLoader
 from torchvision.utils import make_grid, save_image
 from accelerate import Accelerator
 from accelerate.logging import get_logger
-from accelerate.utils import DistributedType, ProjectConfiguration, set_seed
+from accelerate.utils import DistributedType, ProjectConfiguration, set_seed, DistributedDataParallelKwargs
 from safetensors.torch import save_file
 from diffusers.optimization import get_scheduler
 from diffusers.utils import check_min_version, make_image_grid
@@ -28,7 +28,7 @@ import torchvision
 from torchvision import transforms
 from torchvision.transforms import Normalize
 from PIL import Image
-import math, json
+import math, json, time
 from timm.data import IMAGENET_DEFAULT_MEAN, IMAGENET_DEFAULT_STD
 import pyiqa
 import os, random
@@ -82,6 +82,8 @@ def load_model_weights_with_interpolation(accelerator, target_model, state_dict,
     msg = target_model.load_state_dict(new_state_dict, strict=False)
     if accelerator.is_main_process:
         print(f"[{model_name}] Loaded weights. Missing keys: {len(msg.missing_keys)}")
+    skipped = [k for k in state_dict if k not in target_model_state]
+    return msg, skipped
          
 
 def _resolve_ckpt_dir(weight_file_path):
@@ -338,14 +340,88 @@ def load_dataset_config(path):
     return txt_paths, probs
 
 
-def main(config_path):
+LOOPED_DEFAULTS = dict(loss_set='B', loop=False, loop_max_depth=4, lambda_recon=0.5,
+                       inloop_eval=True, step_log=None, save_full_state=True,
+                       loop_state_norm='none', loop_fuse_lr_mult=1.0, strict_init=False, loop_feedback='hidden')
+
+ROPE_BUFFERS = {'feat_rope.freqs_cos', 'feat_rope.freqs_sin'}  # skipped by the loader on purpose
+
+
+FEEDBACK_PREFIXES = ('loop_fuse.', 'loop_embed.')  # parameters of the loop feedback modules
+
+
+def feedback_keys(loop, loop_feedback='hidden'):
+    """State-dict keys of the feedback modules a student built with (loop, loop_feedback) has."""
+    if not loop:
+        return set()
+    keys = set()
+    if loop_feedback in ('hidden', 'both'):
+        keys |= {'loop_fuse.weight', 'loop_fuse.bias'}
+    if loop_feedback in ('hq', 'both'):
+        keys |= {'loop_embed.proj.weight', 'loop_embed.proj.bias'}
+    return keys
+
+
+def check_strict_init(missing_keys, unexpected_keys, skipped_keys, loop, loop_feedback='hidden'):
+    """strict_init: a looped student misses exactly its feedback modules' keys, a control misses
+    nothing (rope buffers excluded); no unexpected or skipped keys in either case."""
+    missing = set(missing_keys) - ROPE_BUFFERS
+    expected = feedback_keys(loop, loop_feedback)
+    if missing != expected or unexpected_keys or skipped_keys:
+        raise ValueError(f"strict_init: pretrained load mismatch: missing={sorted(missing)} expected={sorted(expected)} "
+                         f"unexpected={list(unexpected_keys)} skipped={list(skipped_keys)}")
+
+
+def check_resume_ckpt(args):
+    """Our configs (strict_init) must auto-resume: upstream appends '_resume' to exp_name whenever
+    resume_ckpt is not None, which silently moves the output directory."""
+    if args.strict_init and getattr(args, 'resume_ckpt', None) is not None:
+        raise ValueError("resume_ckpt is set (adds '_resume' to the output dir). To resume, leave resume_ckpt "
+                         "unset and rerun the identical command: the latest checkpoint is found automatically.")
+
+
+def resume_event(step, resume_path, num_processes, local_batch_size, args):
+    return {"resumed_from_step": int(step), "resume_path": str(resume_path), "unix_time": time.time(),
+            "time": time.strftime('%Y-%m-%d %H:%M:%S %Z'), "num_processes": int(num_processes),
+            "local_batch_size": int(local_batch_size), "train_batch_size": args.train_batch_size,
+            "gradient_accumulation_steps": args.gradient_accumulation_steps,
+            "global_batch_per_optimizer_step": int(local_batch_size) * int(num_processes) * args.gradient_accumulation_steps}
+
+
+def step_log_terms(step_terms, reduce_mean):
+    """Mean of each logged term over this process's accumulation micro-batches, then over processes
+    (reduce_mean: one collective on a stacked, detached tensor; called on every rank)."""
+    keys = list(step_terms[0])
+    local = torch.stack([torch.stack([d[k].detach().float() for d in step_terms]).mean() for k in keys])
+    return dict(zip(keys, reduce_mean(local).tolist()))
+
+
+def optimizer_params(model, lr, loop_fuse_lr_mult=1.0):
+    """Parameters for the optimizer: model.parameters() exactly as upstream when the multiplier is 1,
+    else two groups with the feedback modules (loop_fuse.*, loop_embed.*) at lr * loop_fuse_lr_mult."""
+    if loop_fuse_lr_mult == 1.0:
+        return model.parameters()
+    fuse = [p for n, p in model.named_parameters() if n.startswith(FEEDBACK_PREFIXES)]
+    assert fuse, "loop_fuse_lr_mult != 1 requires loop: true"
+    rest = [p for n, p in model.named_parameters() if not n.startswith(FEEDBACK_PREFIXES)]
+    return [{'params': rest}, {'params': fuse, 'lr': lr * loop_fuse_lr_mult}]
+
+
+def main(config_path, overrides=()):
     
     
     # Load configuration
     import os
     from argparse import Namespace
     config = load_config(config_path)
+    for kv in overrides:  # --set key=value (value parsed as YAML)
+        k, v = kv.split('=', 1)
+        config[k] = yaml.safe_load(v)
+    for k, v in LOOPED_DEFAULTS.items():
+        config.setdefault(k, v)
+    assert config['loss_set'] in ('A', 'B', 'C'), config['loss_set']
     args = Namespace(**config)
+    check_resume_ckpt(args)
     args.report_to = normalize_report_to(getattr(args, "report_to", None))
 
 
@@ -390,6 +466,8 @@ def main(config_path):
     print(f'===> expname is {args.exp_name}')
 
     args.output_dir = os.path.join(args.output_dir, args.exp_name)
+    if args.step_log and not os.path.isabs(args.step_log):
+        args.step_log = os.path.join(args.output_dir, args.step_log)
     
     logging_out_dir = Path(args.output_dir, args.logging_dir)
     accelerator_project_config = ProjectConfiguration(project_dir=args.output_dir, logging_dir=str(args.logging_dir))
@@ -399,6 +477,8 @@ def main(config_path):
             mixed_precision=args.mixed_precision,
             log_with=args.report_to,
             project_config=accelerator_project_config,
+            # feedback modules are unused on n_loops == 1 steps: let DDP tolerate it (same n_loops on every rank).
+            kwargs_handlers=[DistributedDataParallelKwargs(find_unused_parameters=True)] if args.loop else None,
         )
 
     print(f'===> choose {len(args.layer_dinov2b_list)} layer fea for CA.')
@@ -442,7 +522,7 @@ def main(config_path):
     base_channel = 4 if args.ae_type == 'sd2' else 16
 
     # Teacher: multi-step flow matching, same architecture as student, no auxiliary_time_cond
-    model_tea = LightningDiT(
+    model_tea = None if args.loss_set == 'A' else LightningDiT(
         input_size=args.resolution // 8,
         patch_size=args.patch_size,
         in_channels=2*base_channel,
@@ -463,7 +543,7 @@ def main(config_path):
     )
 
     tea_ckpt_path = getattr(args, 'teacher_ckpt', None)
-    if tea_ckpt_path is not None:
+    if tea_ckpt_path is not None and model_tea is not None:
         from safetensors.torch import load_file as _load_file
         if tea_ckpt_path.endswith(".safetensors"):
             tea_state_dict = _load_file(tea_ckpt_path)
@@ -473,11 +553,12 @@ def main(config_path):
         if accelerator.is_main_process:
             print(f'=======> Loaded teacher weights from {tea_ckpt_path}')
     
-    model_tea = model_tea.to(accelerator.device)
-    model_tea.eval()
-    requires_grad(model_tea, False)
+    if model_tea is not None:
+        model_tea = model_tea.to(accelerator.device)
+        model_tea.eval()
+        requires_grad(model_tea, False)
 
-    if accelerator.is_main_process:
+    if accelerator.is_main_process and model_tea is not None:
         tea_total_params = sum(p.numel() for p in model_tea.parameters())
         logger.info(f"===========> Teacher parameters: {tea_total_params} ({tea_total_params / 1e9:.3f} B)")
 
@@ -500,7 +581,33 @@ def main(config_path):
         use_rmsnorm=args.use_rmsnorm,
         wo_shift=args.wo_shift,
         num_fused_layers=len(args.layer_dinov2b_list), 
+        loop_fuse=args.loop,
+        loop_state_norm=args.loop_state_norm,
+        loop_feedback=args.loop_feedback,
     )
+
+    # Sets A/C: frozen light decoder (as in inference_vosr_onestep.py) and LPIPS-VGG loss.
+    # Built before set_seed, so their init-time RNG draws do not affect data/noise pairing.
+    decode_fn = lpips_loss_fn = None
+    if args.loss_set in ('A', 'C'):
+        assert args.ae_type == 'sd2', "loss sets A/C use the SD2 light decoder"
+        from models.light_decoder import LightDecoder
+        lw_ckpt = torch.load(getattr(args, 'lwdecoder_path', 'preset/ckpts/sd21_lwdecoder.pth'), map_location="cpu")
+        dec_config = lw_ckpt["config"]
+        light_decoder = LightDecoder(
+            in_channels=dec_config["in_channels"],
+            out_channels=dec_config["out_channels"],
+            block_out_channels=tuple(dec_config["block_out_channels"]),
+            layers_per_block=dec_config["layers_per_block"],
+        )
+        light_decoder.load_state_dict(lw_ckpt["model_state_dict"])
+        light_decoder = light_decoder.to(accelerator.device).eval()
+        requires_grad(light_decoder, False)
+        ae_scaling_factor = model_ae.config.scaling_factor
+        decode_fn = lambda zl: light_decoder(zl / ae_scaling_factor)  # same as tiled_vae.decode_latent, without clamp
+        lpips_loss_fn = pyiqa.create_metric('lpips-vgg', device=accelerator.device, as_loss=True)
+        lpips_loss_fn.eval()
+        requires_grad(lpips_loss_fn, False)
 
     total_params = sum(p.numel() for p in model.parameters())
     total_params_in_billion = total_params / 1e9
@@ -514,7 +621,7 @@ def main(config_path):
         return model
 
     # Optimizer creation
-    params_to_optimize = model.parameters()
+    params_to_optimize = optimizer_params(model, args.learning_rate, args.loop_fuse_lr_mult)
 
     if args.use_8bit_adam:
         try:
@@ -651,6 +758,13 @@ def main(config_path):
         if accelerator.is_main_process:
             logger.info(f"Loading state from {resume_path}")
         accelerator.load_state(resume_path)
+        if accelerator.is_main_process:
+            # Resume restarts the shuffled DataLoader / worker crop streams: the run is no longer
+            # sample-paired with its partner from this step on. Record it for the analysis.
+            with open(os.path.join(args.output_dir, "resume_events.jsonl"), "a") as f:
+                f.write(json.dumps(resume_event(current_step, resume_path, accelerator.num_processes, local_batch_size, args)) + "\n")
+            logger.warning(f"RESUMED at step {current_step}: data order/crops restart, so loop/control pairing is lost "
+                           f"from here (logged to resume_events.jsonl)")
     elif args.pretrained_ckpt:
         pretrained_path = args.pretrained_ckpt
         if accelerator.is_main_process:
@@ -664,7 +778,9 @@ def main(config_path):
             state_dict = torch.load(pretrained_path, map_location="cpu")
 
         unwrapped_model = accelerator.unwrap_model(model)
-        load_model_weights_with_interpolation(accelerator, unwrapped_model, state_dict, model_name="Main Model")
+        load_msg, skipped_keys = load_model_weights_with_interpolation(accelerator, unwrapped_model, state_dict, model_name="Main Model")
+        if args.strict_init:  # off by default: upstream configs load ms weights into the student (r_embedder missing)
+            check_strict_init(load_msg.missing_keys, load_msg.unexpected_keys, skipped_keys, args.loop, args.loop_feedback)
 
         if args.use_ema:
             if accelerator.is_main_process:
@@ -762,6 +878,7 @@ def main(config_path):
         )
 
     gc.disable()
+    step_terms, step_t0 = [], time.time()
     
     while global_step < args.max_train_steps:
         epoch += 1
@@ -790,6 +907,8 @@ def main(config_path):
                 if global_step >= args.max_train_steps:
                     break
                     
+                hq_pix = hq  # ground-truth pixels in [-1, 1] (loss sets A/C)
+                n_loops = sample_n_loops(args.seed or 0, global_step, args.loop_max_depth) if args.loop else 1
                 with torch.no_grad():
                     combined = torch.cat([lq, hq], dim=0)
                     if args.ae_type == 'qwen':
@@ -798,13 +917,25 @@ def main(config_path):
                         combined_latent = unwrapped_model_ae.encode(combined.to(unwrapped_model_ae.dtype)).latent_dist.sample() * unwrapped_model_ae.config.scaling_factor
                     lq, hq = combined_latent.chunk(2, dim=0)
                 
+                terms = {}
                 with accelerator.autocast():
-                    if args.distill_type == 'shortcut':
+                    if args.loss_set == 'A':
+                        loss, terms = vosr.loss_recon_onestep(model, lq, z, hq_pix, decode_fn, lpips_loss_fn, n_loops=n_loops)
+                        loss_backward = loss
+                    elif args.loss_set == 'C':
+                        assert args.distill_type == 'rcgm'
+                        loss, loss_backward, terms = vosr.loss_set_c(model, lq, hq, z, model_tea, hq_pix, decode_fn, lpips_loss_fn,
+                                                                     n_loops=n_loops, lambda_recon=args.lambda_recon)
+                    elif args.distill_type == 'shortcut':
+                        assert not args.loop, "looping is implemented for the rcgm loss only"
                         loss, loss_backward = vosr.loss_fm_distill_shortcut_improved(model, lq, hq, z, model_tea=model_tea)
                     elif args.distill_type == 'rcgm':
-                        loss, loss_backward = vosr.loss_fm_distill_rcgm_improved(model, lq, hq, z, model_tea=model_tea)
+                        loss, loss_backward, terms = vosr.loss_fm_distill_rcgm_improved(model, lq, hq, z, model_tea=model_tea,
+                                                                                         n_loops=n_loops, return_terms=True)
                     else:
                         raise ValueError(f"Invalid distill type: {args.distill_type}")
+                if args.step_log:
+                    step_terms.append({"loss": loss.detach(), **terms})
 
                 # Backward and optimize
                 accelerator.backward(loss_backward)
@@ -823,6 +954,17 @@ def main(config_path):
             if accelerator.sync_gradients:
                 lr_scheduler.step()              
                 progress_bar.update(1)
+                if args.step_log:  # every rank joins the reduction; the main process writes
+                    terms_mean = step_log_terms(step_terms, lambda t: accelerator.reduce(t, reduction="mean"))
+                if args.step_log and accelerator.is_main_process:
+                    rec = {"step": global_step, "n_loops": n_loops, **terms_mean}
+                    now = time.time()
+                    rec["sec_per_step"] = now - step_t0
+                    rec["max_mem_alloc_gb"] = torch.cuda.max_memory_allocated() / 2**30
+                    with open(args.step_log, "a") as f:
+                        f.write(json.dumps(rec) + "\n")
+                    step_t0 = now
+                step_terms = []
                 global_step += 1
                 if global_step % args.checkpointing_steps == 0 and global_step > 0:
                     accelerator.wait_for_everyone()
@@ -830,7 +972,8 @@ def main(config_path):
                     torch.cuda.empty_cache()
                     ckpt_dir = f"{checkpoint_dir}/checkpoint-{global_step:08d}"
                     
-                    accelerator.save_state(ckpt_dir)
+                    if args.save_full_state:
+                        accelerator.save_state(ckpt_dir)
                     
                     if accelerator.is_main_process:
                         import threading
@@ -857,7 +1000,7 @@ def main(config_path):
                         
                     accelerator.wait_for_everyone()
                     torch.cuda.empty_cache()
-                if global_step % args.inference_steps == 1 and global_step > 0:
+                if args.inloop_eval and global_step % args.inference_steps == 1 and global_step > 0:
                     if accelerator.is_main_process:   
                         model.eval()
                         lq_dir   = Path(args.test_lq_dir)
@@ -973,6 +1116,7 @@ if __name__ == '__main__':
     import argparse
     parser = argparse.ArgumentParser()
     parser.add_argument('--config', type=str, default='configs/train_yml/vosr_fm_256_tar.yml', help='Path to config file')
+    parser.add_argument('--set', nargs='*', default=[], metavar='KEY=VALUE', help='override config keys (YAML values)')
     args = parser.parse_args()
     
-    main(args.config)
+    main(args.config, args.set)

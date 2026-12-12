@@ -10,6 +10,12 @@ def _beta_ratio(size, alpha: float, beta: float, device="cpu"):
     return D.Beta(alpha, beta).sample(size).to(device)
 
 
+def sample_n_loops(seed, step, max_depth):
+    """Loop count for one optimizer step: uniform on 1..max_depth, seeded by (seed, step) only.
+    Uses its own generator, so it never touches the global python/numpy/torch RNG."""
+    return int(np.random.default_rng([int(seed), int(step)]).integers(1, int(max_depth) + 1))
+
+
 def stopgrad(x):
     return x.detach().clone()
 
@@ -203,10 +209,10 @@ class VOSR(nn.Module):
         loss = v_loss + self.u_weight * u_loss
         return loss, loss
 
-    def _rcgm_consistency(self, model, rng_state, inp_mixed, lq_mixed, z_t, z_mixed, t, r, t_, r_, v, DELTA_T, RCGM_N):
+    def _rcgm_consistency(self, model, rng_state, inp_mixed, lq_mixed, z_t, z_mixed, t, r, t_, r_, v, DELTA_T, RCGM_N, n_loops=1):
         """Compute RCGM consistency loss."""
         torch.cuda.set_rng_state(rng_state)
-        u_current = model(inp_mixed, t=t, r=r, z=z_mixed)
+        u_current = model(inp_mixed, t=t, r=r, z=z_mixed, n_loops=n_loops)
 
         with torch.no_grad():
             delta = DELTA_T
@@ -225,7 +231,7 @@ class VOSR(nn.Module):
 
                 torch.cuda.set_rng_state(rng_state)
                 inp_step = torch.cat([lq_mixed, z_cur], dim=1)
-                v_step = model(inp_step, t=t_step_.reshape(-1), r=t_next_.reshape(-1), z=z_mixed)
+                v_step = model(inp_step, t=t_step_.reshape(-1), r=t_next_.reshape(-1), z=z_mixed, n_loops=n_loops)
 
                 z_cur = z_cur - dt * v_step
                 Ft_tar = Ft_tar + v_step * dt
@@ -242,7 +248,7 @@ class VOSR(nn.Module):
         u_loss = ((u_current - stopgrad(rcgm_target)) ** 2).mean()
         return u_loss
 
-    def loss_fm_distill_rcgm_improved(self, model, lq, hq, z=None, model_tea=None):
+    def loss_fm_distill_rcgm_improved(self, model, lq, hq, z=None, model_tea=None, n_loops=1, return_terms=False):
         B, device = hq.size(0), hq.device
         DELTA_T = getattr(self.args, 'rcgm_delta_t', 0.01)
         RCGM_N = getattr(self.args, 'rcgm_n_steps', 2)
@@ -263,22 +269,53 @@ class VOSR(nn.Module):
         v = self._teacher_target(model, model_tea, t, t_, lq_noised, lq_weak, z_t, z_noised, z_weak, z_mixed, v_target)
 
         rng_state = torch.cuda.get_rng_state()
-        v_current = model(inp_mixed, t=t, r=t, z=z_mixed)
+        v_current = model(inp_mixed, t=t, r=t, z=z_mixed, n_loops=n_loops)
         v_loss = ((v_current - v) ** 2).mean()
 
-        u_loss = self._rcgm_consistency(model, rng_state, inp_mixed, lq_mixed, z_t, z_mixed, t, r, t_, r_, v, DELTA_T, RCGM_N)
+        u_loss = self._rcgm_consistency(model, rng_state, inp_mixed, lq_mixed, z_t, z_mixed, t, r, t_, r_, v, DELTA_T, RCGM_N, n_loops=n_loops)
 
         loss = v_loss + self.u_weight * u_loss
+        if return_terms:
+            return loss, loss, {"v_loss": v_loss.detach(), "u_loss": u_loss.detach()}
         return loss, loss
+
+    def loss_recon_onestep(self, model, lq, z, gt_pix, decode_fn, lpips_fn, n_loops=1, lpips_weight=2.0):
+        """Loss set A: one-step sample at (t=1, r=0) from the clean LQ latent and full DINOv2
+        features (as at inference), decoded by the frozen decoder; pixel MSE + lpips_weight * LPIPS.
+        decode_fn: latent (model scale) -> pixels in [-1, 1]; gt_pix in [-1, 1];
+        lpips_fn takes two images in [0, 1]."""
+        B, device = lq.size(0), lq.device
+        eps = torch.randn_like(lq)
+        t = torch.ones(B, device=device)
+        r = torch.zeros(B, device=device)
+        u = model(torch.cat([lq, eps], dim=1), t=t, r=r, z=z, n_loops=n_loops)
+        z_hat = eps - u                                   # = sample_onestep with n_steps=1
+        with torch.autocast(device_type=device.type, enabled=False):
+            pred = decode_fn(z_hat.float())               # [-1, 1], not clamped (keeps gradient)
+            gt = gt_pix.float()
+            mse = ((pred - gt) ** 2).mean()
+            lp = lpips_fn(((pred + 1) / 2).clamp(0, 1), ((gt + 1) / 2).clamp(0, 1)).mean()
+        loss = mse + lpips_weight * lp
+        return loss, {"recon_mse": mse.detach(), "recon_lpips": lp.detach()}
+
+    def loss_set_c(self, model, lq, hq, z, model_tea, gt_pix, decode_fn, lpips_fn, n_loops=1, lambda_recon=0.5):
+        """Loss set C: released RCGM distillation loss (set B) + lambda_recon * set A, the A term
+        from one extra student call at (1, 0) with the same n_loops."""
+        loss_b, _, terms = self.loss_fm_distill_rcgm_improved(model, lq, hq, z, model_tea=model_tea, n_loops=n_loops, return_terms=True)
+        loss_a, terms_a = self.loss_recon_onestep(model, lq, z, gt_pix, decode_fn, lpips_fn, n_loops=n_loops)
+        loss = loss_b + lambda_recon * loss_a
+        terms.update(terms_a)
+        terms.update({"loss_b": loss_b.detach(), "loss_a": loss_a.detach()})
+        return loss, loss, terms
 
     
 
     # ──────────────────── Sampling ──────────────────── #
 
     @torch.no_grad()
-    def sample_onestep(self, model, lq, venc_fea=None, n_steps: int = 8, schedule: str = "linear"):
+    def sample_onestep(self, model, lq, venc_fea=None, n_steps: int = 8, schedule: str = "linear", n_loops: int = 1, noise=None):
         B, device = lq.size(0), lq.device
-        z = torch.randn_like(lq)
+        z = torch.randn_like(lq) if noise is None else noise.to(device=lq.device, dtype=lq.dtype)
 
         if schedule == "linear":
             t_seq = torch.linspace(1., 0., n_steps + 1, device=device)
@@ -290,7 +327,7 @@ class VOSR(nn.Module):
         for i in range(n_steps):
             t_cur, t_next = t_seq[i], t_seq[i + 1]
             inp = torch.cat([lq, z], dim=1)
-            u = model(inp, t_cur.repeat(B), t_next.repeat(B), venc_fea)
+            u = model(inp, t_cur.repeat(B), t_next.repeat(B), venc_fea, n_loops=n_loops)
             z = z - (t_cur - t_next) * u
 
         return z
@@ -298,10 +335,10 @@ class VOSR(nn.Module):
     
 
     @torch.no_grad()
-    def sample_multistep_fm(self, model, lq, venc_fea=None, n_steps: int = 25, schedule: str = "linear"):
+    def sample_multistep_fm(self, model, lq, venc_fea=None, n_steps: int = 25, schedule: str = "linear", noise=None):
         B, device = lq.size(0), lq.device
 
-        eps = torch.randn_like(lq)
+        eps = torch.randn_like(lq) if noise is None else noise.to(device=lq.device, dtype=lq.dtype)
 
         # CFG condition preparation (cfg_ratio > 0 always)
         weak_cond_strength_aelq = (self.args.weak_cond_strength_aelq_list[0] + self.args.weak_cond_strength_aelq_list[1]) / 2.

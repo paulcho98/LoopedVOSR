@@ -1,0 +1,1 @@
+/mnt/sde/hyunbin/LoopedVOSR/data/satext_train_list.txt, 1

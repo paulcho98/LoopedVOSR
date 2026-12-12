@@ -328,6 +328,14 @@ class FinalLayer(nn.Module):
         return x
 
 
+def _detach(z):
+    return z.detach() if torch.is_tensor(z) else z
+
+
+def _autocast_active():
+    return torch.is_autocast_enabled('cuda') or torch.is_autocast_enabled('cpu')
+
+
 class LightningDiT(nn.Module):
     """
     Diffusion model with a Transformer backbone.
@@ -353,6 +361,9 @@ class LightningDiT(nn.Module):
         encdim_ratio=2, 
         num_fused_layers=1,
         auxiliary_time_cond=False,
+        loop_fuse=False,
+        loop_state_norm='none',
+        loop_feedback='hidden',
     ):
         super().__init__()
         self.learn_sigma = learn_sigma
@@ -422,7 +433,28 @@ class LightningDiT(nn.Module):
         else:
             self.r_embedder = None
 
+        # Looping: zero-initialised Linear(D, D) that feeds the previous pass's final hidden
+        # state back into the anchor tokens. Absent by default (exactly upstream).
+        # loop_feedback (only with loop_fuse=True, which enables looping): 'hidden' feeds the last hidden
+        # state through loop_fuse; 'hq' feeds the previous pass's clean-latent estimate through loop_embed
+        # (a patch embedding of the latent); 'both' adds the two. All feedback modules are zero-initialised.
+        assert loop_feedback in ('hidden', 'hq', 'both'), loop_feedback
+        assert loop_fuse or loop_feedback == 'hidden', "loop_feedback other than 'hidden' requires loop_fuse=True"
+        self.loop_feedback = loop_feedback
+        self.loop_fuse = nn.Linear(hidden_size, hidden_size) if loop_fuse and loop_feedback != 'hq' else None
+        self.loop_embed = (PatchEmbed(input_size, patch_size, out_channels, hidden_size, bias=True, strict_img_size=False)
+                           if loop_fuse and loop_feedback != 'hidden' else None)
+        # 'rms': fed-back state is RMS-normalised per token (no parameters) before loop_fuse.
+        assert loop_state_norm in ('none', 'rms'), loop_state_norm
+        self.loop_state_norm = loop_state_norm
+
         self.initialize_weights()
+        if self.loop_fuse is not None:
+            nn.init.zeros_(self.loop_fuse.weight)
+            nn.init.zeros_(self.loop_fuse.bias)
+        if self.loop_embed is not None:
+            nn.init.zeros_(self.loop_embed.proj.weight)
+            nn.init.zeros_(self.loop_embed.proj.bias)
 
     def initialize_weights(self):
         # Initialize transformer layers:
@@ -487,7 +519,7 @@ class LightningDiT(nn.Module):
             block.attn.fused_attn = False
             block.cross_attn.fused_attn = False
 
-    def forward(self, x, t, r=None, z=None):
+    def forward(self, x, t, r=None, z=None, n_loops=1, return_passes=False):
         """
         Forward pass of LightningDiT.
         x: (N, C, H, W) tensor of spatial inputs (images or latent representations of images)
@@ -495,7 +527,8 @@ class LightningDiT(nn.Module):
         r: (N,) tensor of auxiliary timesteps (shortcut endpoint)
         """
 
-        use_checkpoint = self.use_checkpoint
+        self._fresh_autocast_casts()
+        x_in = x
         x = self.x_embedder(x)
         t_raw = t                                                        # (N,) save raw timestep
         t = self.t_embedder(t)                                          # (N, D)
@@ -509,16 +542,82 @@ class LightningDiT(nn.Module):
             z = self.layer_norm(z)  
             z = self.mlp_ca(z)  
 
-        for block in self.blocks:
-            if use_checkpoint:
-                x = checkpoint(block, x, c0, z, self.feat_rope, use_reentrant=True)
-            else:
-                x = block(x, c0, z, self.feat_rope)
+        return self._loop_blocks_and_head(x, c0, c, z, self.feat_rope, n_loops, return_passes, x_in, t_raw)
 
-        x = self.final_layer(x, c)                # (N, T, patch_size ** 2 * out_channels)
-        x = self.unpatchify(x)                   # (N, out_channels, H, W)
+    def _fresh_autocast_casts(self):
+        """Looped models only: a gradient call under autocast starts from an empty autocast cast cache.
+        Autocast caches the low-precision cast of a weight at its first use in the autocast context, also
+        under no_grad (earlier no-grad calls, e.g. RCGM rollouts, or earlier loop passes); reusing such a
+        graph-less cast in a gradient call would cut that weight out of backward. Values are unchanged."""
+        if ((self.loop_fuse is not None or self.loop_embed is not None)
+                and torch.is_grad_enabled() and _autocast_active()):
+            torch.clear_autocast_cache()
 
-        return x
+    def _loop_state(self, h, eps=1e-6):
+        if self.loop_state_norm == 'rms':
+            hf = h.float()
+            return (hf * torch.rsqrt(hf.pow(2).mean(dim=-1, keepdim=True) + eps)).to(h.dtype)
+        return h
+
+    def _feedback(self, h, u_prev, x_in, t_raw):
+        """Added to the anchor on pass k > 1, from pass k-1's hidden state h and head output u_prev."""
+        f = None
+        if self.loop_fuse is not None:
+            f = self.loop_fuse(self._loop_state(h))
+        if self.loop_embed is not None:
+            # Clean-latent estimate z_t - t * u_prev, z_t = noisy-latent half of the input cat([lq, z_t]).
+            # Deliberately t, not (t - r): it is always an estimate of the clean latent, also for calls with
+            # r > 0 or r = t; at the one-step point (t=1, r=0) it equals z_t - (t - r) * u.
+            z_t = x_in[:, -self.out_channels:]
+            z_hat = z_t - t_raw.reshape(-1, 1, 1, 1).to(z_t.dtype) * u_prev
+            e = self.loop_embed(z_hat)
+            f = e if f is None else f + e
+        return f
+
+    def _loop_blocks_and_head(self, x0, c0, c, z, feat_rope, n_loops=1, return_passes=False, x_in=None, t_raw=None):
+        """Shared by forward / forward_flexible. Runs the block stack n_loops times on the
+        anchor tokens x0 (pass k>1 input: x0 + feedback from pass k-1, see _feedback); head on the
+        last pass (and, without gradient, on earlier passes when the feedback or return_passes needs it).
+        Only the last pass carries gradient; an enclosing no_grad is respected."""
+        n_loops = int(n_loops)
+        if n_loops < 1:
+            raise ValueError(f"n_loops must be >= 1, got {n_loops}")
+        if n_loops > 1 and self.loop_fuse is None and self.loop_embed is None:
+            raise ValueError("n_loops > 1 requires a model built with loop_fuse=True")
+        use_checkpoint = self.use_checkpoint
+        grad_enabled = torch.is_grad_enabled()
+        hidden, outputs = [], []
+        h = u_prev = None
+        for k in range(n_loops):
+            last = (k == n_loops - 1)
+            # Non-last passes see detached inputs: numerically identical, and they then hit the same
+            # torch.compile graphs as other no-grad calls (requires_grad is part of the guards).
+            xa, ca, za = (x0, c0, z) if last else (x0.detach(), c0.detach(), _detach(z))
+            if last and k > 0 and grad_enabled and _autocast_active():
+                # Autocast caches the low-precision cast of a weight at its first use inside the autocast
+                # context, also under no_grad. Casts made in the earlier (no-grad) passes carry no graph;
+                # reusing them here would cut those weights out of backward. Re-cast for the last pass.
+                torch.clear_autocast_cache()
+            with torch.set_grad_enabled(grad_enabled and last):
+                x = xa if h is None else xa + self._feedback(h, u_prev, x_in, t_raw)
+                for block in self.blocks:
+                    if use_checkpoint:
+                        x = checkpoint(block, x, ca, za, feat_rope, use_reentrant=True)
+                    else:
+                        x = block(x, ca, za, feat_rope)
+                h = x
+                if last:
+                    x = self.final_layer(x, c)                # (N, T, patch_size ** 2 * out_channels)
+                    out = self.unpatchify(x)                  # (N, out_channels, H, W)
+                elif self.loop_embed is not None or return_passes:
+                    with torch.no_grad():
+                        u_prev = self.unpatchify(self.final_layer(h, c.detach())).detach()
+                if return_passes:
+                    hidden.append(h.detach())
+                    outputs.append(out.detach() if last else u_prev)
+        if return_passes:
+            return out, {"hidden": hidden, "outputs": outputs}
+        return out
     
     def _get_dynamic_rope(self, hw_seq_len, device, dtype):
         """
@@ -558,19 +657,19 @@ class LightningDiT(nn.Module):
 
         return dynamic_rope_fn
 
-    def forward_flexible(self, x, t, r=None, z=None):
+    def forward_flexible(self, x, t, r=None, z=None, n_loops=1, return_passes=False):
         """
         Forward pass that supports variable input sizes.
         Unlike the standard forward, this dynamically generates RoPE
         to accommodate the current input resolution.
         """
-        use_checkpoint = self.use_checkpoint
-
         N, C, H, W = x.shape
         assert H == W, "forward_flexible currently only supports square inputs"
 
         current_hw_seq_len = H // self.patch_size
 
+        self._fresh_autocast_casts()
+        x_in = x
         x = self.x_embedder(x)   # (N, T, D)
         t_raw = t   
         t = self.t_embedder(t)                                          # (N, D)
@@ -593,16 +692,7 @@ class LightningDiT(nn.Module):
         else:
             feat_rope = None
 
-        for block in self.blocks:
-            if use_checkpoint:
-                x = checkpoint(block, x, c0, z, feat_rope, use_reentrant=True)
-            else:
-                x = block(x, c0, z, feat_rope)
-
-        x = self.final_layer(x, c)                # (N, T, patch_size ** 2 * out_channels)
-        x = self.unpatchify(x)                    # (N, out_channels, H, W)
-
-        return x
+        return self._loop_blocks_and_head(x, c0, c, z, feat_rope, n_loops, return_passes, x_in, t_raw)
 
   
 
