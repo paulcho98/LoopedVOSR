@@ -406,6 +406,11 @@ def check_loop_config(args):
         raise ValueError(f"need 1 <= loop_min_depth ({args.loop_min_depth}) <= loop_max_depth ({args.loop_max_depth})")
     if args.loop_min_depth != 1 and not args.loop:
         raise ValueError("loop_min_depth != 1 requires loop: true")
+    lgp = args.loop_grad_passes
+    if not (lgp == 'all' or (isinstance(lgp, int) and not isinstance(lgp, bool) and lgp >= 1)):
+        raise ValueError(f"loop_grad_passes must be an int >= 1 or 'all', got {lgp!r}")
+    if lgp != 1 and not args.loop:
+        raise ValueError("loop_grad_passes other than 1 requires loop: true")
     if args.train_feedback_only and not args.loop:
         raise ValueError("train_feedback_only requires loop: true")
     if args.train_feedback_only and args.loop_min_depth < 2:

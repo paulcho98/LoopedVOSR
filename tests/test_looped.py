@@ -1369,21 +1369,101 @@ def test_grad_passes_match_unrolled_reference(mode, norm, n_grad, n_loops):
         assert any(not torch.allclose(g[n], g1[n]) for n in fb + ["blocks.1.mlp.w12.weight"])
 
 
+LEGACY_REV = "423bdd1"   # reviewed implementation before loop_grad_passes (parent of 1f8aea1)
+
+
+@pytest.fixture(scope="module")
+def legacy_lightningdit(tmp_path_factory):
+    """models/lightningdit.py as reviewed at LEGACY_REV, loaded as an independent module."""
+    import importlib
+    import shutil
+    import subprocess
+    import sys
+    try:
+        src = subprocess.run(["git", "show", f"{LEGACY_REV}:models/lightningdit.py"], capture_output=True,
+                             text=True, check=True).stdout
+    except Exception:
+        pytest.skip(f"git revision {LEGACY_REV} not available")
+    root = tmp_path_factory.mktemp("legacy")
+    shutil.copytree("models", root / "legacy_models")
+    (root / "legacy_models" / "lightningdit.py").write_text(src)
+    sys.path.insert(0, str(root))
+    try:
+        mod = importlib.import_module("legacy_models.lightningdit")
+    finally:
+        sys.path.pop(0)
+    assert "loop_grad_passes" not in src
+    return mod
+
+
+def _count_heads(m):
+    calls = []
+    m.final_layer.register_forward_pre_hook(lambda mod, inp: calls.append(1))
+    return calls
+
+
 @pytest.mark.parametrize("mode,norm", FB_MODES)
 @pytest.mark.parametrize("n_loops", [1, 2, 3, 4])
-def test_grad_passes_one_is_bit_identical_to_default(mode, norm, n_loops):
-    m_def = _looped_n(mode, norm)                                    # ctor default
-    m1 = _looped_n(mode, norm, 1)
-    m1.load_state_dict(m_def.state_dict())
+@pytest.mark.parametrize("explicit", [False, True])
+def test_grad_passes_one_matches_legacy_implementation(legacy_lightningdit, mode, norm, n_loops, explicit):
+    """N = 1 (default, or passed explicitly) against the previously reviewed implementation: outputs and
+    every parameter gradient in fp32 and bf16 (with and without return_passes), number of head
+    evaluations, RNG state, and the bf16 gradient call after a prior no-grad use."""
+    new = _looped_n(mode, norm, 1) if explicit else _looped_n(mode, norm)
+    old = legacy_lightningdit.LightningDiT(**KW, loop_fuse=True, loop_feedback=mode, loop_state_norm=norm)
+    old.load_state_dict(new.state_dict(), strict=True)
+    heads = {"new": _count_heads(new), "old": _count_heads(old)}
     x, t, r, z = _inputs_t()
-    for amp in (False, True):
+    x2, t2, r2, z2 = _inputs_t(seed=9)
+    names = [n for n, _ in new.named_parameters()]
+
+    def run(m, amp, rp, pre):
         ctx = _bf16() if amp else torch.autocast("cpu", enabled=False)
+        rng0 = torch.get_rng_state()
         with ctx:
-            o_def, o1 = m_def(x, t, r, z, n_loops=n_loops), m1(x, t, r, z, n_loops=n_loops)
-        assert torch.equal(o_def, o1)
-        gd, g1 = _all_grads(m_def, o_def), _all_grads(m1, o1)
-        for n in gd:
-            assert (gd[n] is None) == (g1[n] is None) and (gd[n] is None or torch.equal(gd[n], g1[n])), n
+            if pre:
+                with torch.no_grad():
+                    m(x2, t2, r2, z2, n_loops=3)
+            res = m(x, t, r, z, n_loops=n_loops, return_passes=rp)
+        out = res[0] if rp else res
+        assert torch.equal(torch.get_rng_state(), rng0)
+        g = dict(zip(names, torch.autograd.grad(out.float().square().mean(), [m.get_parameter(n) for n in names],
+                                                allow_unused=True)))
+        return out, (res[1] if rp else None), g
+
+    for amp, rp, pre in [(False, False, False), (True, False, False), (False, True, False), (True, True, False),
+                         (True, False, True)]:
+        for k in heads:
+            heads[k].clear()
+        o_new, p_new, g_new = run(new, amp, rp, pre)
+        o_old, p_old, g_old = run(old, amp, rp, pre)
+        assert torch.equal(o_new, o_old), (amp, rp, pre)
+        assert len(heads["new"]) == len(heads["old"]), (amp, rp, pre, len(heads["new"]), len(heads["old"]))
+        if rp:
+            for key in ("hidden", "outputs"):
+                assert all(torch.equal(a, b) for a, b in zip(p_new[key], p_old[key])), key
+        for n in names:
+            a, b = g_new[n], g_old[n]
+            assert (a is None) == (b is None), (amp, rp, pre, n)
+            if a is not None:
+                assert torch.equal(a, b), (amp, rp, pre, n)
+
+
+def test_loop_grad_passes_rejects_bool():
+    T = _train_mod()
+    for b in (True, False):
+        with pytest.raises(AssertionError):
+            LightningDiT(**KW, loop_fuse=True, loop_grad_passes=b)
+        with pytest.raises(ValueError, match="loop_grad_passes"):
+            T.check_loop_config(_cfg(loop=True, loop_grad_passes=b))
+    for bad in (0, -2, 2.0, "some", None):
+        with pytest.raises(ValueError):
+            T.check_loop_config(_cfg(loop=True, loop_grad_passes=bad))
+    with pytest.raises(ValueError):
+        T.check_loop_config(_cfg(loop=False, loop_grad_passes=2))
+    for ok in (1, 2, 7, "all"):
+        T.check_loop_config(_cfg(loop=True, loop_grad_passes=ok))
+    T.check_loop_config(_cfg(loop=False, loop_grad_passes=1))
 
 
 @pytest.mark.parametrize("mode,norm", FB_MODES)
@@ -1589,3 +1669,33 @@ def test_bp2_config():
     assert T.LOOPED_DEFAULTS["loop_grad_passes"] == 1
     for k in set(base) - {"train_batch_size", "gradient_accumulation_steps", "output_dir"}:
         assert cfg[k] == base[k], k
+
+
+# ---------------- BP-01: return_passes diagnostics must not break gradients (eager bf16) ----------------
+
+@pytest.mark.parametrize("mode,norm", FB_MODES)
+@pytest.mark.parametrize("n_grad", [1, 2, "all"])
+@pytest.mark.parametrize("n_loops", [2, 3, 4])
+def test_return_passes_keeps_gradients_bf16(mode, norm, n_grad, n_loops):
+    """A gradient call with return_passes=True under bf16 autocast (eager) gives every head, block, prefix
+    and feedback parameter a finite non-zero gradient equal to the same call without return_passes."""
+    m = _looped_n(mode, norm, n_grad)
+    x, t, r, z = _inputs_t()
+    names = [n for n, _ in m.named_parameters()]
+    grads = {}
+    for rp in (False, True):
+        with _bf16():
+            res = m(x, t, r, z, n_loops=n_loops, return_passes=rp)
+        out = res[0] if rp else res
+        grads[rp] = _grads(out.float().square().mean(), m, names)
+        if rp:
+            assert len(res[1]["outputs"]) == n_loops and all(not v.requires_grad for v in res[1]["outputs"])
+    heads = [n for n in names if n.startswith("final_layer.")]
+    must = heads + PREFIX + CORE + [n for n in names if n.startswith(("loop_fuse.", "loop_embed."))]
+    for n in must:
+        assert grad_ok(grads[True][n]), n
+    for n in names:
+        a, b = grads[False][n], grads[True][n]
+        assert (a is None) == (b is None), n
+        if a is not None:
+            assert torch.equal(a, b), n

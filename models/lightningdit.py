@@ -443,8 +443,8 @@ class LightningDiT(nn.Module):
         assert loop_fuse or loop_feedback == 'hidden', "loop_feedback other than 'hidden' requires loop_fuse=True"
         self.loop_feedback = loop_feedback
         # How many of the last passes of a call carry gradient: an int >= 1, or 'all'. 1 = only the last.
-        assert loop_grad_passes == 'all' or (isinstance(loop_grad_passes, int) and loop_grad_passes >= 1), \
-            loop_grad_passes
+        assert loop_grad_passes == 'all' or (isinstance(loop_grad_passes, int) and not isinstance(loop_grad_passes, bool)
+                                             and loop_grad_passes >= 1), loop_grad_passes
         assert loop_fuse or loop_grad_passes == 1, "loop_grad_passes other than 1 requires loop_fuse=True"
         self.loop_grad_passes = loop_grad_passes
         self.loop_fuse = nn.Linear(hidden_size, hidden_size) if loop_fuse and loop_feedback != 'hq' else None
@@ -620,8 +620,12 @@ class LightningDiT(nn.Module):
                 if last:
                     x = self.final_layer(x, c)                # (N, T, patch_size ** 2 * out_channels)
                     out = self.unpatchify(x)                  # (N, out_channels, H, W)
-                elif carry and grad_enabled and self.loop_embed is not None:
-                    u_prev = self.unpatchify(self.final_layer(h, c))   # graph kept into the next gradient pass
+                elif carry and grad_enabled and (self.loop_embed is not None or return_passes):
+                    # graph kept into the next gradient pass (hq/both). When only return_passes needs it
+                    # (hidden mode) the head still runs with grad: a no-grad head here, after the first-carry
+                    # clear, would cache graph-less head casts that the final head then reuses. Its output
+                    # only goes to the detached outputs list, so it adds no gradient.
+                    u_prev = self.unpatchify(self.final_layer(h, c))
                 elif self.loop_embed is not None or return_passes:
                     with torch.no_grad():
                         u_prev = self.unpatchify(self.final_layer(h.detach(), c.detach())).detach()
