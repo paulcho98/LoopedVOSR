@@ -91,7 +91,7 @@ prune_run() {  # $1: a <run>/ldit_*/checkpoints folder
     if [ -z "$L" ]; then   # still looking for the latest complete checkpoint
       todo=0; for o in $ck; do [[ "$o" < "$d" ]] && needs_work "$o" && { todo=1; break; }; done
       [ $todo = 1 ] || return   # nothing older left to prune: skip the settle pause
-      complete "$d" && L=$d
+      complete "$d" && ! in_use "$d" && L=$d   # a checkpoint still open in a process is not taken as complete
     else
       needs_work "$d" && prune_old "$d" "$L"
     fi

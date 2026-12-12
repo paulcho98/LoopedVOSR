@@ -7,6 +7,7 @@
 set -u
 . "$(dirname "$(readlink -f "$0")")/env.sh"
 export LOOPEDVOSR_JOB=1   # marks this job and its children as ours (project/scripts/ours.sh)
+require_watcher
 [ $# -ge 5 ] || { echo "usage: $0 <gpu> <run> <step> <raw|ema> <looped|control|frozen> [control-run]"; exit 2; }
 GPU=$1; RUN=$2; STEP=$3; W=$4; KIND=$5; CTRL=${6:-}
 D=$(run_dir "$RUN"); [ -n "$D" ] || { echo "TRACK ${RUN}_step${STEP}_${W} exit=no_run_dir"; exit 1; }

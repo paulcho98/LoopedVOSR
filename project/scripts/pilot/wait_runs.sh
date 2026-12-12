@@ -7,7 +7,8 @@
 #   REACHED <mode> <N>: <run>=<last step> ...
 #   STALLED <run> last_step=<n> (no step logged for 15 minutes; crash or hang)
 #   YIELD_EVENT <newest YIELD line of $LOGS/yield_events.log>   (yield_watch.sh killed one of our jobs)
-# Exit codes: REACHED 0, STALLED 1, YIELD_EVENT 4. Polls every 30 seconds.
+#   WATCHER_DEAD   (yield_watch.sh's heartbeat is older than 90 seconds)
+# Exit codes: REACHED 0, STALLED 1, YIELD_EVENT 4, WATCHER_DEAD 5. Polls every 30 seconds.
 set -u
 . "$(dirname "$(readlink -f "$0")")/env.sh"
 LOGS=${LOGS_OVERRIDE:-$LOGS}   # tests
@@ -23,13 +24,12 @@ log_age() {  # seconds since the step log (or, before it exists, the launch log)
   local f; f=$(run_dir "$1")/step_log.jsonl; [ -e "$f" ] || f=$RUNS/$1/launch.log
   [ -e "$f" ] && echo $(( $(date +%s) - $(stat -c %Y "$f") )) || echo 0
 }
-ckpt_done() {
-  local d; d=$(run_dir "$1")/checkpoints/checkpoint-$(printf %08d "$N")
-  [ -s "$d/clean_weights/ema_model.safetensors" ] && [ -s "$d/clean_weights/model.safetensors" ] && [ -s "$d/optimizer.bin" ] || return 1
-  local s1 s2
-  s1=$(stat -c %s "$d/optimizer.bin" "$d/clean_weights/ema_model.safetensors" "$d/clean_weights/model.safetensors" | tr '\n' ' ')
+ckpt_done() {  # clean_weights/ is the last thing a checkpoint writes; the pruner may already have removed the resume state
+  local d s1 s2; d=$(run_dir "$1")/checkpoints/checkpoint-$(printf %08d "$N")
+  [ -s "$d/clean_weights/ema_model.safetensors" ] && [ -s "$d/clean_weights/model.safetensors" ] || return 1
+  s1=$(stat -c %s "$d/clean_weights/ema_model.safetensors" "$d/clean_weights/model.safetensors" | tr '\n' ' ')
   sleep 20
-  s2=$(stat -c %s "$d/optimizer.bin" "$d/clean_weights/ema_model.safetensors" "$d/clean_weights/model.safetensors" | tr '\n' ' ')
+  s2=$(stat -c %s "$d/clean_weights/ema_model.safetensors" "$d/clean_weights/model.safetensors" | tr '\n' ' ')
   [ "$s1" = "$s2" ]
 }
 while true; do
@@ -47,6 +47,10 @@ while true; do
   done
   if [ "$(ev_size)" -gt "$EV0" ]; then
     echo "YIELD_EVENT $(grep 'YIELD gpu=' "$EV" | tail -n 1 | cut -c1-400)"; exit 4
+  fi
+  hb=$LOGS/yield_watch.heartbeat
+  if [ ! -e "$hb" ] || [ $(( $(date +%s) - $(stat -c %Y "$hb") )) -gt 90 ]; then
+    echo "WATCHER_DEAD (no fresh $hb): restart yield_watch.sh"; exit 5
   fi
   sleep 30
 done

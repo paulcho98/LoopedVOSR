@@ -80,11 +80,17 @@ check "co-located on GPU 3: our GPU-3 session dead, GPU-5 run and foreign proces
   'none_alive $R3SH $R3A $R3B && all_alive $R5SH $R5A $F && [ "$(nyield yield)" = 1 ] && grep -q "YIELD gpu=3 foreign_pid=$F foreign_cmd=sleep 3009 foreign_cwd=$T ours=$R3A:sleep 3001; $R3B:sleep 3002$" "$T/logs_yield/yield_events.log"'
 sed 's/^/    | /' "$T/logs_yield/yield_events.log"
 
+touch "$T/logs_wait/yield_watch.heartbeat"   # wait_runs.sh needs a live watcher (fresh heartbeat)
 ( sleep 3; echo "[12-12 00:00:00 KST] YIELD gpu=9 foreign_pid=1 test line" >> "$T/logs_wait/yield_events.log" ) & APPENDER=$!
 LOGS_OVERRIDE=$T/logs_wait timeout 60 "$S/pilot/wait_runs.sh" log 999999 no_such_run_yield_test > "$T/wr.out" 2>&1; rc=$?
 wait "$APPENDER"; APPENDER=""
 check "wait_runs.sh exits 4 with YIELD_EVENT when the yield log grows" \
   '[ $rc = 4 ] && [ "$(cat "$T/wr.out")" = "YIELD_EVENT [12-12 00:00:00 KST] YIELD gpu=9 foreign_pid=1 test line" ]'
+
+rm -f -- "$T/logs_wait/yield_watch.heartbeat"
+LOGS_OVERRIDE=$T/logs_wait timeout 60 "$S/pilot/wait_runs.sh" log 999999 no_such_run_yield_test > "$T/wr.out" 2>&1; rc=$?
+check "wait_runs.sh exits 5 with WATCHER_DEAD when the watcher's heartbeat is missing" \
+  '[ $rc = 5 ] && grep -q "^WATCHER_DEAD" "$T/wr.out"'
 
 [ $fails -eq 0 ] && echo "ALL PASS" || echo "$fails FAILED"
 [ $fails -eq 0 ]

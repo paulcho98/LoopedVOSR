@@ -8,6 +8,7 @@
 set -u
 . "$(dirname "$(readlink -f "$0")")/env.sh"
 export LOOPEDVOSR_JOB=1   # marks this job and its children as ours (project/scripts/ours.sh)
+require_watcher
 [ $# -ge 4 ] || { echo "usage: $0 <config> <run> <cards> <port> [key=value ...]"; exit 2; }
 CFG=$1; RUN=$2; CARDS=$3; PORT=$4; shift 4
 [ -f "configs/looped/$CFG.yml" ] || { echo "no config configs/looped/$CFG.yml"; exit 2; }

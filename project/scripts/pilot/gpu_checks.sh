@@ -5,6 +5,7 @@
 set -u
 . "$(dirname "$(readlink -f "$0")")/env.sh"
 export LOOPEDVOSR_JOB=1   # marks this job and its children as ours (project/scripts/ours.sh)
+require_watcher
 [ $# -eq 4 ] || { echo "usage: $0 g g g g"; exit 2; }
 D=$LOGS/gpu_checks_$(TZ=Asia/Seoul date +%m%d_%H%M); mkdir -p "$D"
 run() {  # run <name> <gpu> <command...>
