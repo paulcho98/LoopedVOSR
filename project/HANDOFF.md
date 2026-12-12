@@ -6,7 +6,7 @@ Read this first. Then `project/plan.md` section 11 (11.11 onward for results, 11
 
 ## State at Sat 2026-12-12 16:40 KST
 
-**Nothing of ours is running on any GPU, and nothing may start until the `lipforcing` session sends its all-clear** (expected Sun 2026-12-13, 10:00–12:00 KST). The code is complete, reviewed and pushed. No valid result about looping exists yet.
+**Nothing of ours is running on any GPU, and nothing may start until the `lipforcing` session sends its all-clear.** Its latest estimate (message of Sat 2026-12-12, about 17:00 KST): its run is at iteration 270 of 600 and should end about Sun 2026-12-13 01:30–02:00 KST, with about 30 minutes of evaluation after, so expect the all-clear around **02:30–03:00 KST Sunday** if the run finishes cleanly (earlier estimate was 10:00–12:00). Until then all 8 GPUs stay with it. It will address the all-clear to `looped_sr`; a session with another name must message it. The code is complete, reviewed and pushed. No valid result about looping exists yet.
 
 ### What is established
 
