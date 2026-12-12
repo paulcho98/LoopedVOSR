@@ -415,3 +415,11 @@ Changes to the pilot's set A stage [mine]:
 5. Pick the feedback variant for sets B and C from the set A stage. Then `B_loop`, `C_c1`, `C_loop`. Rough total for everything: 130 GPU-hours of training, about 17 hours on eight cards, plus about 4 hours of full evaluation.
 6. Rerun with reviewed code before quoting: `stage0/teacher_gap.py` (new default weak strength 0.1), `stage0/block_probe.py` (adain), the released student on Real-Text.
 7. Report to the user after the pilot, or earlier if a stop rule fires (section 8, as amended in 11.4).
+
+### 11.15 Repository (2026-12-12)
+
+- **Remote:** `git@github.com-paulcho:paulcho98/LoopedVOSR.git` (private), default branch `main`. Local branch `looped` tracks it. Tag `upstream-base` marks VOSR commit `516f292`; `git diff upstream-base` is the whole project diff. Remote `upstream` is `cswry/VOSR`.
+- **Layout:** the repository root is the VOSR code tree. The plan, the review log and the server scripts live under `project/`; the old paths `/mnt/sde/hyunbin/LoopedVOSR/{plan.md,reviews,release_gpus.sh,prune_ckpts.sh}` are symlinks into it.
+- **Identity:** repo-local `user.name paulcho98`. The machine's global git identity and `gh` logins belong to other people and must not be used. No attribution trailers in commits.
+- **Convention:** commit after each reviewed change and after each stage's results are written into this file, and push. Reviews from now on diff against the last reviewed commit, not against `upstream-base`.
+- **Not tracked:** weights, datasets, the environment, run and evaluation outputs. Before making the repository public: add change notices to the three modified upstream files (Apache-2.0), and remove server paths and scheduling notes from this file and the review transcripts.
