@@ -47,7 +47,7 @@ dry_done=" "
 yield() {  # yield GPU $1; $2 = this poll's rows
   local idx=$1 f="" o="" p tag=YIELD c alive=0
   for p in $(awk -v i="$idx" '$1==i && $3=="foreign"{print $2}' <<< "$2"); do   # re-validate now
-    live "$p" && ! ours "$p" && { f=$p; break; }
+    live "$p" && ! ours "$p" && live "$p" && { f=$p; break; }   # still alive after ours said no: not one that just exited
   done
   for p in $(awk -v i="$idx" '$1==i && $3=="ours"{print $2}' <<< "$2"); do
     c=$(cmdline "$p"); [ -n "$c" ] && { alive=1; o="$o$p:${c:0:200}; "; }
