@@ -148,6 +148,10 @@ def compare_regions(res_a, res_b, n_boot=10000, seed=0, same_checkpoint=True, al
             raise ValueError('a region run is not reportable (CPU smoke run)')
         if not r.get('linked'):
             raise ValueError('a region run has no linked eval_looped unit; unlinked results are not comparable')
+        if not (r.get('unit') or {}).get('identity'):
+            # no override admits this: a region comparison never includes an unidentified checkpoint
+            raise ValueError('a region run has no checkpoint identity; unidentified region results are '
+                             'not comparable')
     checks = check_pairing(res_a, res_b, same_checkpoint, allow_unverified, allow_unlinked)
     checks['full_set'] = check_stem_sets(res_a, res_b)
     return {**_header(res_a, res_b, paths, checks), 'recogniser': res_a['recogniser'], 'dataset': res_a['dataset'],

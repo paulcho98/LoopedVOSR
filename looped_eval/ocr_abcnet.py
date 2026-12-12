@@ -117,6 +117,14 @@ def agreement(region_result, tair_result, mode='e2e_none'):
         raise ValueError('agreement is defined against an ABCNet v2 spotting run')
     if region_result.get('limit') or not region_result.get('reportable'):
         raise ValueError('agreement needs a full, reportable (GPU) region run, not a limited or CPU smoke run')
+    # both sides must cover the dataset's full image set, and the same one: a limited or older spotting
+    # result would otherwise let the check pass on a subset of instances
+    for side, res in (('region', region_result), ('spotting', tair_result)):
+        if not res.get('full_set') or res.get('expected_stems') is None:
+            raise ValueError(f'agreement needs the full image set on both sides; the {side} run is limited '
+                             f'or does not record its image set')
+    if sorted(region_result['expected_stems']) != sorted(tair_result['expected_stems']):
+        raise ValueError('region and spotting runs cover different image sets')
     for k in ('dataset', 'images_sha256'):
         if region_result[k] != tair_result[k]:
             raise ValueError(f'region and spotting runs differ in {k}')

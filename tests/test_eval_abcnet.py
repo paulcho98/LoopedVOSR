@@ -236,13 +236,15 @@ def test_build_command(tmp_path):
 
 
 def _region(rows, **kw):
-    return {'dataset': 'satext_lv1', 'images_sha256': 'h', 'rows': rows, 'limit': None, 'reportable': True, **kw}
+    return {'dataset': 'satext_lv1', 'images_sha256': 'h', 'rows': rows, 'limit': None, 'reportable': True,
+            'expected_stems': ['s'], 'full_set': True, **kw}
 
 
-def _tair(preds, corrects):
+def _tair(preds, corrects, **kw):
     inst = [{'stem': 's', 'gt_idx': i, 'pred': p, 'correct': c, 'outcome': 'missed' if p is None else
              ('correct' if c else 'wrong_text')} for i, (p, c) in enumerate(zip(preds, corrects))]
-    return {'spotter': 'abcnet', 'dataset': 'satext_lv1', 'images_sha256': 'h', 'modes': {'e2e_none': {'instances': inst}}}
+    return {'spotter': 'abcnet', 'dataset': 'satext_lv1', 'images_sha256': 'h', 'expected_stems': ['s'],
+            'full_set': True, 'modes': {'e2e_none': {'instances': inst}}, **kw}
 
 
 ROWS = [{'stem': 's', 'gt_idx': i, 'pred': p, 'correct': c} for i, (p, c) in
@@ -271,6 +273,18 @@ def test_agreement_refuses_partial_inputs():
         OB.agreement(_region(ROWS, reportable=False), t)
     with pytest.raises(ValueError, match='5 matched spotting instances but 4'):
         OB.agreement(_region(ROWS[:4]), t)  # a matched instance without a region row
+    # both sides must record the SAME FULL image set (review RG-01, round 2): a limited or older spotting
+    # result must not let the check pass on a subset
+    one = _tair(['abc'], [True])
+    assert OB.agreement(_region(ROWS[:1]), one)['passed']                       # baseline: would pass
+    for bad in (dict(one, full_set=False), {k: v for k, v in one.items() if k != 'full_set'},
+                {k: v for k, v in one.items() if k != 'expected_stems'}, dict(one, expected_stems=None)):
+        with pytest.raises(ValueError, match='full image set on both sides'):
+            OB.agreement(_region(ROWS[:1]), bad)
+    with pytest.raises(ValueError, match='full image set on both sides'):
+        OB.agreement(_region(ROWS[:1], full_set=False), one)
+    with pytest.raises(ValueError, match='different image sets'):
+        OB.agreement(_region(ROWS[:1]), dict(one, expected_stems=['s', 't']))
 
 
 def test_failed_agreement_exits_nonzero(tmp_path, monkeypatch):
@@ -310,6 +324,14 @@ def test_unlinked_region_results(tmp_path, monkeypatch):
         OA.compare_regions(res, linked, allow_unlinked=True, allow_unverified=True)
     with pytest.raises(ValueError, match='not reportable'):
         OA.compare_regions(dict(linked, reportable=False), dict(linked, images_sha256='x'))
+    # a linked result whose unit carries no checkpoint identity never enters a region comparison,
+    # whatever overrides are given (review RG-05, round 2)
+    noid = dict(linked, unit=dict(linked['unit'], identity=None), images_sha256='y')
+    for kw in ({}, {'allow_unverified': True}, {'allow_unverified': True, 'allow_unlinked': True}):
+        with pytest.raises(ValueError, match='no checkpoint identity'):
+            OA.compare_regions(noid, dict(linked, images_sha256='x'), **kw)
+        with pytest.raises(ValueError, match='no checkpoint identity'):
+            OA.compare_regions(dict(linked, images_sha256='x'), noid, **kw)
 
 
 def test_regions_script_parses_under_env_python():
