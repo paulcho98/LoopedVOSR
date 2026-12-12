@@ -107,7 +107,7 @@ def model_kwargs(args, auxiliary_time_cond=None, **extra):
 # args.json keys containing 'loop': those that change the model -> LightningDiT ctor argument,
 # and those that only affect training. Any other 'loop' key is an error (it may change the model).
 LOOP_CTOR_KEYS = {'loop': 'loop_fuse', 'loop_state_norm': 'loop_state_norm', 'loop_feedback': 'loop_feedback'}
-LOOP_TRAIN_ONLY_KEYS = {'loop_max_depth', 'loop_min_depth', 'loop_fuse_lr_mult', 'inloop_eval'}
+LOOP_TRAIN_ONLY_KEYS = {'loop_max_depth', 'loop_min_depth', 'loop_grad_passes', 'loop_fuse_lr_mult', 'inloop_eval'}
 # Feedback modules a looped checkpoint carries, by loop_feedback mode (models/lightningdit.py).
 FEEDBACK_PREFIXES = {'hidden': {'loop_fuse.'}, 'hq': {'loop_embed.'}, 'both': {'loop_fuse.', 'loop_embed.'}}
 
@@ -278,9 +278,7 @@ class Pipeline:
             else:
                 u, passes = self.model(inp, t, r, z_fea, n_loops=n_loops, return_passes=True)
                 rep = replay_passes(self.model, inp, t, r, z_fea, n_loops)
-                for name in ('hidden', 'outputs'):
-                    if not all(torch.equal(a, b) for a, b in zip(rep[name], passes[name])):
-                        raise RuntimeError(f'replayed {name} differ from the model: update looped_eval/mech.py')
+                check_replay(rep, passes, u, n_loops)
                 diag['rel_dh'].append(rel_changes(passes['hidden']))
                 diag['rel_du'].append(rel_changes(passes['outputs']))
                 diag['z_hat'].append([(z - t_cur * uk).cpu() for uk in passes['outputs']])
@@ -298,6 +296,22 @@ class Pipeline:
     @torch.no_grad()
     def decode(self, latent):
         return decode_dispatch(self.vae, latent, self.args, None, None, self.light_decoder)
+
+
+def check_replay(rep, passes, u, n_loops):
+    """The replay must reproduce the model's return_passes exactly: n_loops entries in every list,
+    each equal, and the sampled output u equal to the last output."""
+    for name in ('hidden', 'outputs'):
+        if not (len(rep[name]) == len(passes[name]) == n_loops):
+            raise RuntimeError(f'{name}: {len(rep[name])} replayed and {len(passes[name])} returned passes, '
+                               f'expected {n_loops}')
+        for k, (a, b) in enumerate(zip(rep[name], passes[name])):
+            if not torch.equal(a, b):
+                raise RuntimeError(f'replayed {name}[{k}] differs from the model: update looped_eval/mech.py')
+    if not (torch.equal(u, passes['outputs'][-1]) and torch.equal(u, rep['outputs'][-1])):
+        raise RuntimeError('sampled output differs from the last returned/replayed output')
+    if len(rep['feedback']) != n_loops - 1:
+        raise RuntimeError(f'{len(rep["feedback"])} feedback terms for {n_loops} passes')
 
 
 def rel_changes(xs):

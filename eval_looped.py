@@ -28,7 +28,7 @@ from looped_eval.data import DATASETS, dataset_pairs
 from looped_eval.noise import batch_noise, __doc__ as NOISE_DOC
 from looped_eval.metrics import Metrics, EVERY_SEED, FIRST_SEED_ONLY
 from looped_eval.mech import per_image_records, pixel_records, flat_values, mean_structure
-from looped_eval.text_regions import instances_for, polygon_mask, token_coverage
+from looped_eval.text_regions import ANNOTATIONS, instances_for, polygon_mask, token_coverage
 
 
 def unit_name(seed, n_steps, n_loops, cf, limit=None):
@@ -65,13 +65,14 @@ MANIFEST_VERSION = 2
 # it on a finished unit would otherwise silently save nothing.
 COMPARED = ['weights_sha256', 'args_json_sha256', 'dataset', 'pairs_sha256', 'n_images', 'scale',
             'limit', 'seed', 'n_steps', 'n_loops', 'color_fix', 'metrics', 'diagnostics', 'noise',
-            'batch_size', 'save_images', 'pixel_diagnostics']
+            'batch_size', 'save_images', 'pixel_diagnostics', 'annotations_sha256']
 # Value assumed for a compared key that an older manifest does not have.
-MANIFEST_DEFAULTS = {'pixel_diagnostics': 0}
+MANIFEST_DEFAULTS = {'pixel_diagnostics': 0, 'annotations_sha256': None}
 # 'diagnostics' in the manifest: False, or the version of the diagnostic record set. Version 1
-# (recorded as True) had rel_dh/rel_du only; version 2 adds looped_eval.mech's records, so a
-# version-1 unit asked for again with --diagnostics fails loudly instead of being skipped.
-DIAGNOSTICS_VERSION = 2
+# (recorded as True) had rel_dh/rel_du only; version 2 added looped_eval.mech's records; version 3
+# splits the latent correction statistics into all/text/nontext. A unit of an older version asked
+# for again with --diagnostics fails loudly instead of being skipped.
+DIAGNOSTICS_VERSION = 3
 
 
 def unit_manifest(a, weight_path, args_json, dataset, pairs, scale, seed, n_steps, n_loops, cf):
@@ -85,6 +86,9 @@ def unit_manifest(a, weight_path, args_json, dataset, pairs, scale, seed, n_step
         'color_fix': cf, 'metrics': EVERY_SEED + (FIRST_SEED_ONLY if seed == a.nr_extra_seed else []),
         'diagnostics': DIAGNOSTICS_VERSION if (a.diagnostics and n_loops > 1) else False,
         'pixel_diagnostics': a.pixel_diagnostics if (a.diagnostics and n_loops > 1) else 0,
+        # text regions used by the diagnostics: corrected annotations must not be silently skipped
+        'annotations_sha256': (file_sha256(ANNOTATIONS[dataset]) if (a.diagnostics and n_loops > 1
+                                                                       and dataset in ANNOTATIONS) else None),
         'noise': NOISE_DOC.strip(),
         'batch_size': a.batch_size, 'save_images': a.save_images if seed == 0 else 0,
         'backbone_check': a.backbone_check,  # recorded, not compared (does not change outputs)
@@ -127,18 +131,21 @@ def check_finite(name, values):
 
 
 def diagnostic_records(pipe, a, dataset, batch, idx, diag, hq_u8):
-    """Per-image loop diagnostics (looped_eval.mech) for one batch: rel_dh/rel_du, latent-space
-    correction stats vs the GT latent, feedback/anchor ratio (with text/non-text split on annotated
-    datasets) and, for images with index < --pixel_diagnostics, pixel-space correction stats."""
+    """Per-image loop diagnostics (looped_eval.mech) for one batch (one sampling step): rel_dh/rel_du,
+    latent-space correction stats vs the GT latent and feedback/anchor ratio (both with text/non-text
+    splits on annotated datasets) and, for images with index < --pixel_diagnostics, pixel-space
+    correction stats."""
     B = len(batch)
     z_gt = pipe.encode_hq(hq_u8)
     inst = instances_for(dataset, [p[0] for p in batch])
     masks = [polygon_mask(i, hq_u8[0].shape[0]) for i in inst] if inst is not None else None
-    cov = None
+    assert len(diag['z_hat']) == 1, 'diagnostics are defined for one sampling step only'
+    cov = lat_cov = None
     if masks is not None:
         grid = int(round(diag['rho'][0][0].shape[1] ** 0.5))
         cov = np.stack([token_coverage(m, grid).ravel() for m in masks])
-    recs = per_image_records(diag, z_gt, cov)
+        lat_cov = np.stack([token_coverage(m, z_gt.shape[-1]) for m in masks])  # (B, h, w) latent cells
+    recs = per_image_records(diag, z_gt, cov, lat_cov)
     for k in range(B):
         recs[k]['rel_dh'] = [s[k] for s in diag['rel_dh']]  # [n_steps][K-1]
         recs[k]['rel_du'] = [s[k] for s in diag['rel_du']]
@@ -193,6 +200,10 @@ def parse():
     a.backbone_check = None
     if a.pixel_diagnostics and not a.diagnostics:
         p.error('--pixel_diagnostics needs --diagnostics')
+    if a.diagnostics and any(n != 1 for n in a.n_steps):
+        # with r = t_next > 0 the model's output is not a clean-latent estimate, so the correction
+        # statistics against the GT would be mislabelled: diagnostics are one-step only
+        p.error('--diagnostics needs --n_steps 1')
     if any(s < 0 for s in a.seeds):
         p.error(f'--seeds must be >= 0, got {a.seeds}')
     if a.nr_extra_seed is None:

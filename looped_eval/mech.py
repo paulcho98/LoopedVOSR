@@ -10,8 +10,11 @@ Correction statistics for one transition k -> k+1, with GT target g and estimate
   e_k = g - x_k,  D_k = x_{k+1} - x_k
   r_k = |D_k| / |e_k|,  a_k = cos(e_k, D_k),  G_k = 2 r_k a_k - r_k^2
 G_k = (|e_k|^2 - |e_{k+1}|^2) / |e_k|^2 exactly, since |e_{k+1}|^2 = |e_k|^2 - 2<e_k, D_k> + |D_k|^2.
-Degenerate cases are explicit, never NaN: |D_k| = 0 -> r = a = G = 0 (nothing changed);
-|e_k| = 0 (estimate already exact) -> r, a, G are None (undefined) and counted as degenerate.
+Degenerate cases are explicit, never NaN, and checked in this order: |e_k| = 0 (estimate already
+exact, or an empty region) -> r, a, G are None (undefined) and counted as degenerate; otherwise
+|D_k| = 0 -> r = a = G = 0 (nothing changed).
+Text/non-text splits weight errors and updates by sqrt(c) and sqrt(1 - c), c = text coverage of
+each latent cell (8x8 pixel block) or pixel, so squared norms are coverage-weighted.
 """
 import numpy as np
 import torch
@@ -85,10 +88,10 @@ def correction_stats(target, est):
         e, d = g - xk, xk1 - xk
         ne, nd, dot = e.norm(dim=1), d.norm(dim=1), (e * d).sum(dim=1)
         for b in range(B):
-            if nd[b] == 0:
-                vals = (0.0, 0.0, 0.0)
-            elif ne[b] == 0:
+            if ne[b] == 0:  # estimate already exact (or empty region): undefined, also with no update
                 vals = (None, None, None)
+            elif nd[b] == 0:
+                vals = (0.0, 0.0, 0.0)
             else:
                 rr = float(nd[b] / ne[b])
                 aa = float(dot[b] / (ne[b] * nd[b]))
@@ -98,11 +101,12 @@ def correction_stats(target, est):
     return out
 
 
-def masked_correction_stats(target, est, mask):
-    """correction_stats restricted to the elements where mask (broadcastable, 0/1) is 1."""
-    m = mask.bool().expand_as(target)
-    sel = lambda x: torch.where(m, x, torch.zeros_like(x))  # noqa: E731  zeros outside: no contribution
-    return correction_stats(sel(target), [sel(e) for e in est])
+def weighted_correction_stats(target, est, weight):
+    """correction_stats on a region given by per-element weights in [0, 1] (broadcastable): errors and
+    updates are multiplied by sqrt(weight), so squared norms are weight-weighted sums. A 0/1 mask
+    restricts to the masked elements exactly."""
+    w = weight.double().clamp(0, 1).sqrt()
+    return correction_stats(target.double() * w, [e.double() * w for e in est])
 
 
 def feedback_ratio(f, x0):
@@ -126,19 +130,26 @@ def ratio_summary(rho, coverage=None):
     return out
 
 
-def per_image_records(diag, z_gt, coverage=None):
+def per_image_records(diag, z_gt, coverage=None, latent_coverage=None):
     """Per-image diagnostic records from Pipeline.sample's diag for one batch.
 
-    Returns a list (B) of {'latent': {'r','a','G'}: [n_steps][K-1], 'rho': {'mean','p95'[,'text','nontext']}:
-    [n_steps][K-1]}. z_gt: (B, C, h, w) ground-truth latent; coverage: (B, T) token text coverage or None."""
+    Returns a list (B) of {'latent': {region: {'r','a','G'}: [n_steps][K-1]}, 'rho': {'mean','p95'
+    [,'text','nontext']}: [n_steps][K-1]}, region in all [, text, nontext]. z_gt: (B, C, h, w) ground-truth
+    latent; coverage: (B, T) token text coverage; latent_coverage: (B, h, w) latent-cell text coverage."""
     B = z_gt.shape[0]
-    recs = [{'latent': {'r': [], 'a': [], 'G': []}, 'rho': {}} for _ in range(B)]
+    regions = {'all': None}
+    if latent_coverage is not None:
+        c = torch.as_tensor(np.asarray(latent_coverage), dtype=torch.float64)[:, None]
+        regions.update(text=c, nontext=1 - c)
+    recs = [{'latent': {g: {'r': [], 'a': [], 'G': []} for g in regions}, 'rho': {}} for _ in range(B)]
     for z_hat, rho in zip(diag['z_hat'], diag['rho']):
-        cs = correction_stats(z_gt.cpu(), z_hat)
+        for g, w in regions.items():
+            cs = correction_stats(z_gt.cpu(), z_hat) if w is None else weighted_correction_stats(z_gt.cpu(), z_hat, w)
+            for b in range(B):
+                for key in ('r', 'a', 'G'):
+                    recs[b]['latent'][g][key].append(cs[key][b])
         rs = [ratio_summary(x, coverage) for x in rho]  # one per transition
         for b in range(B):
-            for key in ('r', 'a', 'G'):
-                recs[b]['latent'][key].append(cs[key][b])
             for key in rs[0]:
                 recs[b]['rho'].setdefault(key, []).append([s[key][b] for s in rs])
     return recs
@@ -149,8 +160,8 @@ def pixel_records(decoded, gt, text_mask=None):
     decoded: [K] tensors (B, 3, H, W) in [0, 1]; gt: (B, 3, H, W) in [0, 1]."""
     out = {'all': correction_stats(gt, decoded)}
     if text_mask is not None:
-        out['text'] = masked_correction_stats(gt, decoded, text_mask)
-        out['nontext'] = masked_correction_stats(gt, decoded, 1 - text_mask)
+        out['text'] = weighted_correction_stats(gt, decoded, text_mask)
+        out['nontext'] = weighted_correction_stats(gt, decoded, 1 - text_mask)
     B = gt.shape[0]
     return [{region: {k: v[b] for k, v in st.items()} for region, st in out.items()} for b in range(B)]
 

@@ -82,6 +82,10 @@ def test_degenerate_cases_are_explicit():
     cs = M.correction_stats(t, [t, x])  # zero error, non-zero update: undefined
     assert (cs['r'][0], cs['a'][0], cs['G'][0]) == ([None], [None], [None])
     assert M.flat_values(cs) == []
+    cs = M.correction_stats(t, [t, t])  # zero error AND zero update (e.g. an empty region): undefined
+    assert (cs['r'][0], cs['a'][0], cs['G'][0]) == ([None], [None], [None])
+    empty = M.weighted_correction_stats(torch.randn(1, 4), [torch.randn(1, 4), torch.randn(1, 4)], torch.zeros(1, 4))
+    assert empty['G'][0] == [None]
     assert M.mean_structure([{'r': [None]}, {'r': [2.0]}]) == {'r': [{'mean': 2.0, 'n': 1}]}
 
 
@@ -92,7 +96,25 @@ def test_masked_stats_only_use_masked_elements():
     mask = torch.zeros(1, 1, 4, 4, dtype=torch.float64)
     mask[..., :2, :] = 1
     full = M.correction_stats(tgt[..., :2, :], [e[..., :2, :] for e in est])
-    assert M.masked_correction_stats(tgt, est, mask)['G'][0][0] == pytest.approx(full['G'][0][0], rel=1e-12)
+    assert M.weighted_correction_stats(tgt, est, mask)['G'][0][0] == pytest.approx(full['G'][0][0], rel=1e-12)
+
+
+def test_coverage_weighted_stats_by_hand():
+    # one latent channel, 2x2 cells with text coverage c; errors e = g - x0, updates D = x1 - x0
+    g = torch.tensor([[[[1.0, 2.0], [0.0, -1.0]]]], dtype=torch.float64)
+    x0 = torch.tensor([[[[0.0, 0.0], [1.0, 1.0]]]], dtype=torch.float64)
+    x1 = torch.tensor([[[[0.5, 3.0], [1.0, 0.0]]]], dtype=torch.float64)
+    c = torch.tensor([[[[1.0, 0.25], [0.0, 0.5]]]], dtype=torch.float64)
+    e, d = [1, 2, -1, -2], [0.5, 3, 0, -1]
+    for w, weights in ((c, [1, 0.25, 0, 0.5]), (1 - c, [0, 0.75, 1, 0.5])):
+        see = sum(wi * ei * ei for wi, ei in zip(weights, e))
+        sdd = sum(wi * di * di for wi, di in zip(weights, d))
+        sed = sum(wi * ei * di for wi, ei, di in zip(weights, e, d))
+        s_next = sum(wi * (ei - di) ** 2 for wi, ei, di in zip(weights, e, d))
+        st = M.weighted_correction_stats(g, [x0, x1], w)
+        assert st['r'][0][0] == pytest.approx((sdd / see) ** 0.5, rel=1e-12)
+        assert st['a'][0][0] == pytest.approx(sed / (see * sdd) ** 0.5, rel=1e-12)
+        assert st['G'][0][0] == pytest.approx((see - s_next) / see, rel=1e-12)
 
 
 # --------------------------------------------------------------------------- replay
@@ -105,8 +127,17 @@ def test_replay_reproduces_model_exactly(mode, norm):
         out, passes = m(x, t, r, z, n_loops=4, return_passes=True)
         rep = M.replay_passes(m, x, t, r, z, 4)
         assert torch.equal(rep['outputs'][-1], out)
-        assert all(torch.equal(a, b) for a, b in zip(rep['hidden'], passes['hidden']))
-        assert all(torch.equal(a, b) for a, b in zip(rep['outputs'], passes['outputs']))
+        for name in ('hidden', 'outputs'):
+            assert len(rep[name]) == len(passes[name]) == 4
+            for a, b in zip(rep[name], passes[name]):
+                assert torch.equal(a, b)
+        P.check_replay(rep, passes, out, 4)
+        for broken in (dict(rep, hidden=rep['hidden'][:-1]), dict(rep, outputs=[]),
+                       dict(rep, feedback=rep['feedback'][:1])):
+            with pytest.raises(RuntimeError):
+                P.check_replay(broken, passes, out, 4)
+        with pytest.raises(RuntimeError, match='sampled output'):
+            P.check_replay(rep, passes, out + 1, 4)
         assert len(rep['feedback']) == 3 and all(float(f.abs().max()) > 0 for f in rep['feedback'])
         # the recomputed pass input x0 + f_k, run through the blocks, gives the model's next pass
         x0, c0, c, zz, rope = M._prelude(m, x, t, r, z)
@@ -214,17 +245,19 @@ def test_eval_diagnostics_end_to_end_to_16_passes(toy, monkeypatch, mode):
     s = json.loads((out / 'seed0_steps1_loops16_nofix.summary.json').read_text())
     assert s['transformer_passes_per_image'] == 16 and s['timing_includes_diagnostics'] is True
     assert s['sec_per_image'] > 0 and 'peak_gpu_mem_gb' in s
-    assert s['manifest']['diagnostics'] == 2 and s['manifest']['pixel_diagnostics'] == 2
+    assert s['manifest']['diagnostics'] == 3 and s['manifest']['pixel_diagnostics'] == 2
+    assert s['manifest']['annotations_sha256'] == E.file_sha256(T.ANNOTATIONS['toy'])
     rows = [json.loads(x) for x in (out / 'seed0_steps1_loops16_nofix.jsonl').read_text().splitlines()]
     for i, r in enumerate(rows):
         lat = r['latent']
-        assert len(lat['G']) == 1 and len(lat['G'][0]) == 15  # one step, 15 transitions
+        assert set(lat) == {'all', 'text', 'nontext'}
+        assert len(lat['all']['G']) == 1 and len(lat['text']['G'][0]) == 15  # one step, 15 transitions
         assert set(r['rho']) == {'mean', 'p95', 'text', 'nontext'} and len(r['rho']['mean'][0]) == 15
         assert ('pixel' in r) == (i < 2)
         if 'pixel' in r:
             assert set(r['pixel'][0]) == {'all', 'text', 'nontext'} and len(r['pixel'][0]['all']['G']) == 15
     d = s['diagnostics']
-    assert len(d['latent']['r'][0]) == 15 and d['pixel'][0]['all']['G'][0]['n'] == 2  # [step][region][k]
+    assert len(d['latent']['nontext']['r'][0]) == 15 and d['pixel'][0]['all']['G'][0]['n'] == 2  # [step][region][k]
 
 
 def test_backbone_check(tmp_path, toy, monkeypatch):
@@ -258,6 +291,26 @@ def test_backbone_check(tmp_path, toy, monkeypatch):
     assert m['backbone_check']['identical'] and m['backbone_check']['n_tensors'] == 2
 
 
+def test_diagnostics_are_one_step_only(monkeypatch):
+    import eval_looped as E
+    monkeypatch.setattr(sys, 'argv', ['eval_looped.py', '--ckpt', 'x', '--diagnostics', '--n_steps', '1', '2'])
+    with pytest.raises(SystemExit):
+        E.parse()
+
+
+def test_changed_annotations_fail_loudly(toy, monkeypatch, tmp_path):
+    E, argv, out = toy
+    monkeypatch.setattr(E, 'Pipeline', lambda *x, **k: _tiny_pipeline('hq'))
+    monkeypatch.setattr(sys, 'argv', argv + ['--n_loops', '2', '--diagnostics'])
+    with torch._dynamo.config.patch(disable=True):
+        E.main()
+        ann = json.loads((tmp_path / 'ann.json').read_text())
+        ann['sa_1_crop_0']['0']['text_instances'][0]['text'] = 'AC'  # a corrected annotation
+        (tmp_path / 'ann.json').write_text(json.dumps(ann))
+        with pytest.raises(SystemExit, match='annotations_sha256'):
+            E.main()
+
+
 def test_pixel_diagnostics_requires_diagnostics(monkeypatch):
     import eval_looped as E
     monkeypatch.setattr(sys, 'argv', ['eval_looped.py', '--ckpt', 'x', '--pixel_diagnostics', '2'])
@@ -273,7 +326,7 @@ def test_old_diagnostics_unit_fails_loudly(toy, monkeypatch):
         E.main()
     f = out / 'seed0_steps1_loops2_nofix.summary.json'
     d = json.loads(f.read_text())
-    d['manifest']['diagnostics'] = True  # as written by the round-4 code (rel_dh/rel_du only)
+    d['manifest']['diagnostics'] = 2  # as written by commit 430994f (latent stats without text split)
     d['manifest'].pop('pixel_diagnostics')
     f.write_text(json.dumps(d))
     with pytest.raises(SystemExit, match="'diagnostics'"):
@@ -302,20 +355,37 @@ def test_cluster_bootstrap_known_answers():
     assert (r_iid['hi'] - r_iid['lo']) < 0.6 * (r['hi'] - r['lo'])
 
 
-def test_source_clusters():
-    assert A.source_of('sa_827563_crop_2') == 'sa_827563'
-    assert A.source_of('Canon_001_HR_crop_1') == 'Canon_001_HR'
-    assert A.source_of('Canon_001_LR4') == 'Canon_001_LR4'
+def test_source_clusters_on_real_stems():
+    import collections
+    from looped_eval.data import dataset_pairs
+    srcs = {}
+    for ds in ('satext_lv1', 'realtext', 'realsr', 'screensr'):
+        pairs, _ = dataset_pairs(ds)
+        srcs[ds] = collections.Counter(A.source_of(p[0], ds) for p in pairs)
+    assert len(srcs['satext_lv1']) == 986
+    assert collections.Counter(srcs['satext_lv1'].values()) == {1: 972, 2: 14}
+    assert len(srcs['realtext']) == 235 and max(srcs['realtext'].values()) == 27
+    assert len(srcs['realsr']) == 100 and len(srcs['screensr']) == 130
+    assert A.source_of('sa_827563_crop_2', 'satext_lv3') == 'sa_827563'
+    assert A.source_of('Canon_001_HR_crop_1', 'realtext') == 'Canon_001'
+    assert A.source_of('DSC_1302_x4_16_crop_0', 'realtext') == 'DSC_1302'
+    assert A.source_of('P1160820_x4_crop_0', 'realtext') == 'P1160820'
+    assert A.source_of('Canon_001_LR4', 'realsr') == 'Canon_001'
+    for stem, ds in (('Canon_001_crop_1', 'realtext'), ('sa_1', 'satext_lv1'), ('x_crop_0', 'satext_lv2')):
+        with pytest.raises(ValueError, match='no known source form'):
+            A.source_of(stem, ds)
 
 
-def _write_unit(root, tag, ds, seed, loops, rows, cf='adain', limit=None, steps=1, pairs_sha='p'):
+def _write_unit(root, tag, ds, seed, loops, rows, cf='adain', limit=None, steps=1, pairs_sha='p', weights='w',
+                manifest=True):
     d = root / tag / ds
     d.mkdir(parents=True, exist_ok=True)
     name = A.unit_name(seed, steps, loops, cf, limit)
     (d / f'{name}.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in rows))
-    (d / f'{name}.summary.json').write_text(json.dumps({
-        'dataset': ds, 'seed': seed, 'n_steps': steps, 'color_fix': cf, 'limit': limit, 'n_images': len(rows),
-        'manifest': {'pairs_sha256': pairs_sha}}))
+    summ = {'dataset': ds, 'seed': seed, 'n_steps': steps, 'color_fix': cf, 'limit': limit, 'n_images': len(rows)}
+    if manifest:
+        summ['manifest'] = {'pairs_sha256': pairs_sha, 'weights_sha256': weights, 'args_json_sha256': 'j'}
+    (d / f'{name}.summary.json').write_text(json.dumps(summ))
 
 
 def _rows(stems, psnr, lpips):
@@ -329,13 +399,14 @@ def test_analyze_paired_gains(tmp_path):
             _write_unit(tmp_path, 'L', ds, seed, 1, _rows(stems, [20, 20, 20], [0.3, 0.3, 0.3]))
             # 2 passes: +1 dB on seed 0, +3 dB on seed 1 (mean +2); LPIPS lower by 0.1 (better)
             _write_unit(tmp_path, 'L', ds, seed, 2, _rows(stems, [21 + 2 * seed] * 3, [0.2] * 3))
-            _write_unit(tmp_path, 'C', ds, seed, 1, _rows(stems, [19, 19, 19], [0.3, 0.3, 0.3]))
+            _write_unit(tmp_path, 'C', ds, seed, 1, _rows(stems, [19, 19, 19], [0.3, 0.3, 0.3]), weights='c')
     res = A.main(['--root', str(tmp_path), '--tag', 'L', '--control', 'C', '--control_loops', '2',
                   '--datasets', 'satext_lv1', 'satext_lv2', '--seeds', '0', '1', '--transitions', '1-2', '1-4',
                   '--metrics', 'psnr_y', 'lpips', '--n_boot', '200', '--out', str(tmp_path / 'g.json')])
     get = {(r['comparison'], r['dataset'], r['metric']): r for r in res}
     r = get[('L: 1->2 passes', 'satext_lv1', 'psnr_y')]
     assert r['mean'] == pytest.approx(2.0) and r['n_units'] == 3 and r['n_clusters'] == 2 and r['n_seeds'] == 2
+    assert r['identity_verified'] is True
     assert get[('L: 1->2 passes', 'satext_lv1', 'lpips')]['mean'] == pytest.approx(0.1)  # oriented
     pooled = get[('L: 1->2 passes', 'satext_all', 'psnr_y')]
     assert pooled['n_units'] == 6 and pooled['n_clusters'] == 2  # levels share source images
@@ -344,14 +415,16 @@ def test_analyze_paired_gains(tmp_path):
     assert json.loads((tmp_path / 'g.json').read_text())['results']
 
 
+RT = ['Canon_001_HR_crop_0', 'DSC_0001_x4_3_crop_0']
+
+
 @pytest.mark.parametrize('break_how', ['color_fix', 'rows', 'pairs', 'seed'])
 def test_analyze_refuses_mismatched_units(tmp_path, break_how):
-    stems = ['a_crop_0', 'b_crop_0']
-    _write_unit(tmp_path, 'L', 'realtext', 0, 1, _rows(stems, [1, 1], [0, 0]))
-    _write_unit(tmp_path, 'L', 'realtext', 1, 1, _rows(stems, [1, 1], [0, 0]))
-    _write_unit(tmp_path, 'L', 'realtext', 0, 2, _rows(stems, [2, 2], [0, 0]))
+    _write_unit(tmp_path, 'L', 'realtext', 0, 1, _rows(RT, [1, 1], [0, 0]))
+    _write_unit(tmp_path, 'L', 'realtext', 1, 1, _rows(RT, [1, 1], [0, 0]))
+    _write_unit(tmp_path, 'L', 'realtext', 0, 2, _rows(RT, [2, 2], [0, 0]))
     if break_how != 'seed':
-        _write_unit(tmp_path, 'L', 'realtext', 1, 2, _rows(stems, [2, 2], [0, 0]))
+        _write_unit(tmp_path, 'L', 'realtext', 1, 2, _rows(RT, [2, 2], [0, 0]))
     s = json.loads((tmp_path / 'L' / 'realtext' / 'seed0_steps1_loops2_adain.summary.json').read_text())
     if break_how == 'color_fix':
         s['color_fix'] = 'wavelet'
@@ -360,10 +433,47 @@ def test_analyze_refuses_mismatched_units(tmp_path, break_how):
     (tmp_path / 'L' / 'realtext' / 'seed0_steps1_loops2_adain.summary.json').write_text(json.dumps(s))
     if break_how == 'rows':
         (tmp_path / 'L' / 'realtext' / 'seed0_steps1_loops2_adain.jsonl').write_text(
-            ''.join(json.dumps(r) + '\n' for r in _rows(['b_crop_0', 'a_crop_0'], [2, 2], [0, 0])))
+            ''.join(json.dumps(r) + '\n' for r in _rows(RT[::-1], [2, 2], [0, 0])))
     with pytest.raises(A.PairingError):
         A.main(['--root', str(tmp_path), '--tag', 'L', '--datasets', 'realtext', '--seeds', '0', '1',
                 '--transitions', '1-2', '--metrics', 'psnr_y', '--n_boot', '50'])
+
+
+def _identity_case(tmp_path, w_a1, w_b1, manifest=True, ds2_weights=None):
+    """Tag L at 1 and 2 passes on realtext and satext_lv1, seeds 0 and 1, with chosen weight hashes."""
+    st = {'realtext': RT, 'satext_lv1': ['sa_1_crop_0', 'sa_2_crop_0']}
+    for ds, stems in st.items():
+        for seed in (0, 1):
+            wa = w_a1 if not (ds2_weights and ds == 'satext_lv1') else ds2_weights
+            _write_unit(tmp_path, 'L', ds, seed, 1, _rows(stems, [1, 1], [0, 0]), weights=wa, manifest=manifest)
+            wb = w_b1
+            _write_unit(tmp_path, 'L', ds, seed, 2, _rows(stems, [2, 2], [0, 0]), weights=wb, manifest=manifest)
+    return ['--root', str(tmp_path), '--tag', 'L', '--datasets', 'realtext', 'satext_lv1', '--seeds', '0', '1',
+            '--transitions', '1-2', '--metrics', 'psnr_y', '--n_boot', '50']
+
+
+def test_analyze_checkpoint_identity(tmp_path):
+    # same tag, pass counts from different checkpoints (e.g. step 1000 vs step 2000)
+    with pytest.raises(A.PairingError, match='different checkpoints'):
+        A.main(_identity_case(tmp_path / 'a', 'w1000', 'w2000'))
+    # one side mixes checkpoints across datasets
+    with pytest.raises(A.PairingError, match='mixes checkpoints'):
+        A.main(_identity_case(tmp_path / 'b', 'w', 'w', ds2_weights='other'))
+    # one side mixes checkpoints across seeds
+    argv = _identity_case(tmp_path / 'c', 'w', 'w')
+    f = tmp_path / 'c' / 'L' / 'realtext' / 'seed1_steps1_loops2_adain.summary.json'
+    s = json.loads(f.read_text())
+    s['manifest']['weights_sha256'] = 'other'
+    f.write_text(json.dumps(s))
+    with pytest.raises(A.PairingError, match='mixes checkpoints'):
+        A.main(argv)
+    # no manifests: refused, or compared with the override and marked
+    argv = _identity_case(tmp_path / 'd', 'w', 'w', manifest=False)
+    with pytest.raises(A.PairingError, match='no checkpoint identity'):
+        A.main(argv)
+    res = A.main(argv + ['--allow_unverified_identity'])
+    assert res and all(r['identity_verified'] is False for r in res)
+    assert all(r['identity_verified'] for r in A.main(_identity_case(tmp_path / 'e', 'w', 'w')))
 
 
 def test_unit_name_matches_eval_looped():
@@ -376,3 +486,10 @@ def test_training_only_loop_keys_accepted():
     a = _args(loop=True, loop_feedback='hq', loop_min_depth=2, loop_max_depth=4, train_feedback_only=True)
     m = P.build_model(a, _model('hq').state_dict())
     assert m.loop_kwargs == {'loop_fuse': True, 'loop_feedback': 'hq'}
+
+
+@pytest.mark.parametrize('grad_passes', [1, 'all'])
+def test_loop_grad_passes_is_training_only(grad_passes):
+    a = _args(loop=True, loop_feedback='hidden', loop_grad_passes=grad_passes)
+    m = P.build_model(a, _model('hidden').state_dict())
+    assert m.loop_kwargs == {'loop_fuse': True, 'loop_feedback': 'hidden'}
