@@ -60,15 +60,18 @@ def region_ocr(images, dataset, recognise, batch=64, include_out_of_charset=Fals
         out = recognise(crops)
         assert len(out) == len(crops), 'recogniser returned a different number of results'
         preds.extend(out)
-    rows = []
-    for (stem, i, t), (text, conf) in zip(jobs, preds):
-        st = strata(t, dataset)
-        scored = st['in_charset'] or include_out_of_charset
-        rows.append({'stem': stem, 'gt_idx': i, 'gt_text': t['text'], 'gt_norm': normalize(t['text']),
-                     'pred': text, 'pred_norm': normalize(text), 'confidence': float(conf),
-                     'correct': bool(word_correct(t['text'], text)) if scored else None,
-                     'cer': cer(t['text'], text) if scored else None, **st})
-    return rows
+    return [score_row(stem, i, t, text, conf, dataset, include_out_of_charset)
+            for (stem, i, t), (text, conf) in zip(jobs, preds)]
+
+
+def score_row(stem, gt_idx, instance, pred, conf, dataset, include_out_of_charset=False):
+    """One per-instance row (the format ocr_analyze consumes) from a ground-truth instance and a prediction."""
+    st = strata(instance, dataset)
+    scored = st['in_charset'] or include_out_of_charset
+    return {'stem': stem, 'gt_idx': gt_idx, 'gt_text': instance['text'], 'gt_norm': normalize(instance['text']),
+            'pred': pred, 'pred_norm': normalize(pred), 'confidence': float(conf),
+            'correct': bool(word_correct(instance['text'], pred)) if scored else None,
+            'cer': cer(instance['text'], pred) if scored else None, **st}
 
 
 def summarize(rows):
