@@ -10,6 +10,7 @@ torch.randn_like on the global CUDA generator.
 """
 import argparse
 import glob
+import hashlib
 import inspect
 import json
 import os
@@ -18,6 +19,7 @@ import sys
 import numpy as np
 import torch
 from PIL import Image
+from safetensors import safe_open
 from safetensors.torch import load_file
 from torchvision import transforms
 
@@ -32,6 +34,7 @@ from models.lightningdit import LightningDiT  # noqa: E402
 from models.light_decoder import LightDecoder  # noqa: E402
 from tiled_vae import encode_dispatch, decode_dispatch  # noqa: E402
 from vosr import VOSR  # noqa: E402
+from looped_eval.mech import replay_passes, feedback_ratio  # noqa: E402
 
 # The released script calls torch.hub.set_dir('preset/ckpts/torch_cache') relative to its cwd
 # (VOSR/). Point it at the same directory absolutely so DINOv2 and pyiqa weights resolve there
@@ -104,7 +107,7 @@ def model_kwargs(args, auxiliary_time_cond=None, **extra):
 # args.json keys containing 'loop': those that change the model -> LightningDiT ctor argument,
 # and those that only affect training. Any other 'loop' key is an error (it may change the model).
 LOOP_CTOR_KEYS = {'loop': 'loop_fuse', 'loop_state_norm': 'loop_state_norm', 'loop_feedback': 'loop_feedback'}
-LOOP_TRAIN_ONLY_KEYS = {'loop_max_depth', 'loop_fuse_lr_mult', 'inloop_eval'}
+LOOP_TRAIN_ONLY_KEYS = {'loop_max_depth', 'loop_min_depth', 'loop_fuse_lr_mult', 'inloop_eval'}
 # Feedback modules a looped checkpoint carries, by loop_feedback mode (models/lightningdit.py).
 FEEDBACK_PREFIXES = {'hidden': {'loop_fuse.'}, 'hq': {'loop_embed.'}, 'both': {'loop_fuse.', 'loop_embed.'}}
 
@@ -165,6 +168,34 @@ def build_model(args, state_dict, auxiliary_time_cond=None):
     return model
 
 
+FEEDBACK_KEY_PREFIXES = ('loop_fuse.', 'loop_embed.')
+
+
+def tensor_sha256(t):
+    """SHA-256 over dtype, shape and raw bytes of a tensor."""
+    h = hashlib.sha256(f'{t.dtype}|{tuple(t.shape)}|'.encode())
+    h.update(t.contiguous().flatten().view(torch.uint8).numpy().tobytes())
+    return h.hexdigest()
+
+
+def backbone_check(weight_path, control_path):
+    """Every non-feedback tensor of `weight_path` must be bit-identical to `control_path`'s, with the
+    same key set (feedback keys: loop_fuse.*, loop_embed.*). Raises SystemExit otherwise; returns the
+    record stored in the unit manifest."""
+    def hashes(path):
+        with safe_open(path, 'pt') as f:
+            return {k: tensor_sha256(f.get_tensor(k)) for k in f.keys() if not k.startswith(FEEDBACK_KEY_PREFIXES)}
+    run, ctl = hashes(weight_path), hashes(control_path)
+    only_run, only_ctl = sorted(set(run) - set(ctl)), sorted(set(ctl) - set(run))
+    differ = sorted(k for k in set(run) & set(ctl) if run[k] != ctl[k])
+    if only_run or only_ctl or differ:
+        raise SystemExit(f'backbone check failed against {control_path}: {len(differ)} tensors differ '
+                         f'(e.g. {differ[:3]}), only in run {only_run[:3]}, only in control {only_ctl[:3]}')
+    joint = hashlib.sha256(''.join(f'{k}={run[k]};' for k in sorted(run)).encode()).hexdigest()
+    return {'control_weights': os.path.realpath(control_path), 'identical': True, 'n_tensors': len(run),
+            'backbone_sha256': joint}
+
+
 # ----------------------------------------------------------------------------- pipeline
 
 class Pipeline:
@@ -216,8 +247,13 @@ class Pipeline:
     def sample(self, lq_latent, z_fea, noise, n_steps=1, n_loops=1, diagnostics=False):
         """One-step-model flow sampling from the given noise. Returns (latent, diag or None).
 
-        diag (n_loops > 1 only): {'rel_dh': [n_steps][B][K-1], 'rel_du': ...}, the relative change
-        ||x_k - x_{k-1}|| / ||x_{k-1}|| of the hidden state / output between consecutive passes."""
+        diag (n_loops > 1 only), one entry per sampling step:
+          'rel_dh', 'rel_du': [n_steps][B][K-1], ||x_k - x_{k-1}|| / ||x_{k-1}|| of hidden state / output;
+          'z_hat': [n_steps][K] CPU tensors (B, C, h, w), clean-latent estimate z_t - t * u_k of pass k
+                   (the model's own convention for the hq feedback; = z - (t - r) u_k at t=1, r=0);
+          'rho':   [n_steps][K-1] CPU tensors (B, T), per token ||feedback_k|| / ||anchor x0||.
+        The diagnostic forward is replayed from the model's modules (looped_eval.mech) and must equal
+        the model's own return_passes output bit for bit; otherwise this raises."""
         assert n_loops == 1 or self.model.is_looped, \
             f'n_loops={n_loops} needs a looped checkpoint (loop_fuse.* or loop_embed.* weights)'
         noise = noise.to(lq_latent.device, lq_latent.dtype)
@@ -230,21 +266,34 @@ class Pipeline:
         B = lq_latent.size(0)
         t_seq = torch.linspace(1., 0., n_steps + 1, device=lq_latent.device)
         z = noise
-        diag = {'rel_dh': [], 'rel_du': []} if diagnostics else None
+        diag = {'rel_dh': [], 'rel_du': [], 'z_hat': [], 'rho': []} if diagnostics else None
         for i in range(n_steps):
             t_cur, t_next = t_seq[i], t_seq[i + 1]
             inp = torch.cat([lq_latent, z], dim=1)
+            t, r = t_cur.repeat(B), t_next.repeat(B)
             if n_loops == 1:
-                u = self.model(inp, t_cur.repeat(B), t_next.repeat(B), z_fea)
+                u = self.model(inp, t, r, z_fea)
             elif not diagnostics:
-                u = self.model(inp, t_cur.repeat(B), t_next.repeat(B), z_fea, n_loops=n_loops)
+                u = self.model(inp, t, r, z_fea, n_loops=n_loops)
             else:
-                u, passes = self.model(inp, t_cur.repeat(B), t_next.repeat(B), z_fea,
-                                       n_loops=n_loops, return_passes=True)
+                u, passes = self.model(inp, t, r, z_fea, n_loops=n_loops, return_passes=True)
+                rep = replay_passes(self.model, inp, t, r, z_fea, n_loops)
+                for name in ('hidden', 'outputs'):
+                    if not all(torch.equal(a, b) for a, b in zip(rep[name], passes[name])):
+                        raise RuntimeError(f'replayed {name} differ from the model: update looped_eval/mech.py')
                 diag['rel_dh'].append(rel_changes(passes['hidden']))
                 diag['rel_du'].append(rel_changes(passes['outputs']))
+                diag['z_hat'].append([(z - t_cur * uk).cpu() for uk in passes['outputs']])
+                diag['rho'].append([feedback_ratio(f, rep['x0']).cpu() for f in rep['feedback']])
             z = z - (t_cur - t_next) * u
         return z, diag
+
+    @torch.no_grad()
+    def encode_hq(self, hq_u8):
+        """Ground-truth latent: HQ uint8 images through the same VAE path and mode as the LQ input."""
+        hq = torch.stack([torch.from_numpy(np.ascontiguousarray(h)).permute(2, 0, 1) for h in hq_u8])
+        hq = hq.to(self.device, torch.float32) / 255.0 * 2.0 - 1.0
+        return encode_dispatch(self.vae, hq, self.args, self.device)[0]
 
     @torch.no_grad()
     def decode(self, latent):

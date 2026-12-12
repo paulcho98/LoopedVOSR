@@ -23,10 +23,12 @@ import numpy as np
 import torch
 from PIL import Image
 
-from looped_eval.pipeline import Pipeline, resolve_checkpoint, to_uint8, color_fix, COLOR_FIXES
+from looped_eval.pipeline import Pipeline, resolve_checkpoint, to_uint8, color_fix, COLOR_FIXES, backbone_check
 from looped_eval.data import DATASETS, dataset_pairs
 from looped_eval.noise import batch_noise, __doc__ as NOISE_DOC
 from looped_eval.metrics import Metrics, EVERY_SEED, FIRST_SEED_ONLY
+from looped_eval.mech import per_image_records, pixel_records, flat_values, mean_structure
+from looped_eval.text_regions import instances_for, polygon_mask, token_coverage
 
 
 def unit_name(seed, n_steps, n_loops, cf, limit=None):
@@ -63,7 +65,13 @@ MANIFEST_VERSION = 2
 # it on a finished unit would otherwise silently save nothing.
 COMPARED = ['weights_sha256', 'args_json_sha256', 'dataset', 'pairs_sha256', 'n_images', 'scale',
             'limit', 'seed', 'n_steps', 'n_loops', 'color_fix', 'metrics', 'diagnostics', 'noise',
-            'batch_size', 'save_images']
+            'batch_size', 'save_images', 'pixel_diagnostics']
+# Value assumed for a compared key that an older manifest does not have.
+MANIFEST_DEFAULTS = {'pixel_diagnostics': 0}
+# 'diagnostics' in the manifest: False, or the version of the diagnostic record set. Version 1
+# (recorded as True) had rel_dh/rel_du only; version 2 adds looped_eval.mech's records, so a
+# version-1 unit asked for again with --diagnostics fails loudly instead of being skipped.
+DIAGNOSTICS_VERSION = 2
 
 
 def unit_manifest(a, weight_path, args_json, dataset, pairs, scale, seed, n_steps, n_loops, cf):
@@ -75,8 +83,11 @@ def unit_manifest(a, weight_path, args_json, dataset, pairs, scale, seed, n_step
         'dataset': dataset, 'pairs_sha256': pairs_fingerprint(pairs, scale), 'n_images': len(pairs),
         'scale': scale, 'limit': a.limit, 'seed': seed, 'n_steps': n_steps, 'n_loops': n_loops,
         'color_fix': cf, 'metrics': EVERY_SEED + (FIRST_SEED_ONLY if seed == a.nr_extra_seed else []),
-        'diagnostics': bool(a.diagnostics and n_loops > 1), 'noise': NOISE_DOC.strip(),
+        'diagnostics': DIAGNOSTICS_VERSION if (a.diagnostics and n_loops > 1) else False,
+        'pixel_diagnostics': a.pixel_diagnostics if (a.diagnostics and n_loops > 1) else 0,
+        'noise': NOISE_DOC.strip(),
         'batch_size': a.batch_size, 'save_images': a.save_images if seed == 0 else 0,
+        'backbone_check': a.backbone_check,  # recorded, not compared (does not change outputs)
     }
 
 
@@ -102,7 +113,7 @@ def unit_done(out_base, name, manifest, accept_legacy=False):
         old = dict(old, batch_size=summary.get('batch_size'))
         keys = [k for k in COMPARED if k != 'save_images']
         print(f'skip version-1 unit (--accept_legacy; save_images not compared): {path}')
-    diff = [k for k in keys if old.get(k) != manifest.get(k)]
+    diff = [k for k in keys if old.get(k, MANIFEST_DEFAULTS.get(k)) != manifest.get(k)]
     if diff:
         raise SystemExit(f'{path}: finished unit has a different manifest for {diff}; '
                          f'use another --tag/--out_dir (nothing was skipped or overwritten)')
@@ -113,6 +124,34 @@ def check_finite(name, values):
     bad = [v for v in values if not math.isfinite(v)]
     if bad:
         raise ValueError(f'non-finite {name} values {bad[:5]}: unit not recorded')
+
+
+def diagnostic_records(pipe, a, dataset, batch, idx, diag, hq_u8):
+    """Per-image loop diagnostics (looped_eval.mech) for one batch: rel_dh/rel_du, latent-space
+    correction stats vs the GT latent, feedback/anchor ratio (with text/non-text split on annotated
+    datasets) and, for images with index < --pixel_diagnostics, pixel-space correction stats."""
+    B = len(batch)
+    z_gt = pipe.encode_hq(hq_u8)
+    inst = instances_for(dataset, [p[0] for p in batch])
+    masks = [polygon_mask(i, hq_u8[0].shape[0]) for i in inst] if inst is not None else None
+    cov = None
+    if masks is not None:
+        grid = int(round(diag['rho'][0][0].shape[1] ** 0.5))
+        cov = np.stack([token_coverage(m, grid).ravel() for m in masks])
+    recs = per_image_records(diag, z_gt, cov)
+    for k in range(B):
+        recs[k]['rel_dh'] = [s[k] for s in diag['rel_dh']]  # [n_steps][K-1]
+        recs[k]['rel_du'] = [s[k] for s in diag['rel_du']]
+    sel = [k for k in range(B) if idx[k] < a.pixel_diagnostics]
+    if sel:
+        gt = torch.from_numpy(np.stack([hq_u8[k] for k in sel])).permute(0, 3, 1, 2).double() / 255.0
+        tm = torch.from_numpy(np.stack([masks[k] for k in sel]))[:, None].double() if masks is not None else None
+        for z_hat in diag['z_hat']:  # per sampling step
+            dec = [(pipe.decode(zk[sel].to(pipe.device)) * 0.5 + 0.5).double().cpu() for zk in z_hat]
+            for j, px in zip(sel, pixel_records(dec, gt, tm)):
+                recs[j].setdefault('pixel', []).append(px)
+    check_finite('diagnostic', flat_values(recs))
+    return recs
 
 
 def mean(xs):
@@ -138,11 +177,22 @@ def parse():
     p.add_argument('--nr_extra_seed', type=int, default=None,
                    help='NIQE and MANIQA are computed only for this seed; default: first of --seeds; '
                         '-1: never; any other value must be in --seeds')
-    p.add_argument('--diagnostics', action='store_true', help='per-pass relative change (looped ckpts)')
+    p.add_argument('--diagnostics', action='store_true',
+                   help='looped ckpts, n_loops > 1: per-pass change, latent correction stats vs the GT latent, '
+                        'feedback/anchor ratio (looped_eval.mech)')
+    p.add_argument('--pixel_diagnostics', type=int, default=0,
+                   help='with --diagnostics: decoded pixel-space correction stats for the first N images')
+    p.add_argument('--assert_same_backbone', default=None, metavar='CONTROL_CKPT',
+                   help='fail unless every non-feedback tensor equals this checkpoint\'s bit for bit')
+    p.add_argument('--backbone_step', type=int, default=None, help='step of --assert_same_backbone (run dirs)')
+    p.add_argument('--backbone_weights', choices=['ema', 'raw'], default='ema')
     p.add_argument('--limit', type=int, default=None, help='first N images only (debug/cross-check)')
     p.add_argument('--accept_legacy', action='store_true',
                    help='skip finished units that have no manifest instead of failing')
     a = p.parse_args()
+    a.backbone_check = None
+    if a.pixel_diagnostics and not a.diagnostics:
+        p.error('--pixel_diagnostics needs --diagnostics')
     if any(s < 0 for s in a.seeds):
         p.error(f'--seeds must be >= 0, got {a.seeds}')
     if a.nr_extra_seed is None:
@@ -157,7 +207,7 @@ def run_config(pipe, metrics, a, tag, dataset, pairs, scale, seed, n_steps, n_lo
     names = {cf: unit_name(seed, n_steps, n_loops, cf, a.limit) for cf in cfs}
     metric_names = EVERY_SEED + (FIRST_SEED_ONLY if seed == a.nr_extra_seed else [])
     rows = {cf: [] for cf in cfs}
-    diag_dh, diag_du = [], []
+    diag_recs = []
     t_model, t_model_warm, peak = 0.0, 0.0, 0
     resident = torch.cuda.memory_allocated() if torch.cuda.is_available() else 0
     for b0 in range(0, len(pairs), a.batch_size):
@@ -179,12 +229,10 @@ def run_config(pipe, metrics, a, tag, dataset, pairs, scale, seed, n_steps, n_lo
         t_model += dt
         if b0 > 0:
             t_model_warm += dt
-        if diag:
-            check_finite('diagnostic', [v for d in (diag['rel_dh'], diag['rel_du']) for s in d for r in s for v in r])
-            for k in range(len(batch)):
-                diag_dh.append([s[k] for s in diag['rel_dh']])  # [n_steps][K-1]
-                diag_du.append([s[k] for s in diag['rel_du']])
         hq_u8 = [np.asarray(Image.open(p[2]).convert('RGB')) for p in batch]
+        recs = diagnostic_records(pipe, a, dataset, batch, idx, diag, hq_u8) if diag else None
+        if recs:
+            diag_recs.extend(recs)
         for cf in cfs:
             fixed = [color_fix(sr, inp, cf) for sr, inp in zip(sr_u8, inputs)]
             assert all(f.shape == h.shape for f, h in zip(fixed, hq_u8)), 'SR/HQ size mismatch'
@@ -192,7 +240,8 @@ def run_config(pipe, metrics, a, tag, dataset, pairs, scale, seed, n_steps, n_lo
             for m in metric_names:
                 check_finite(f'{cf}/{m}', sc[m])
             for k, (stem, _, _) in enumerate(batch):
-                rows[cf].append({'index': idx[k], 'stem': stem, **{m: sc[m][k] for m in metric_names}})
+                rows[cf].append({'index': idx[k], 'stem': stem, **{m: sc[m][k] for m in metric_names},
+                                 **(recs[k] if recs else {})})
                 if seed == 0 and idx[k] < a.save_images:
                     d = os.path.join(out_base, names[cf] + '_images')
                     os.makedirs(d, exist_ok=True)
@@ -214,17 +263,17 @@ def run_config(pipe, metrics, a, tag, dataset, pairs, scale, seed, n_steps, n_lo
             'peak_gpu_mem_gb': peak / 2**30, 'resident_gpu_mem_gb_before_unit': resident / 2**30,
             'timing_scope': 'LQ load + resize + VAE encode + DINOv2 + sampling + decode + quantise; '
                             'excludes colour fix and metrics; peak memory includes resident metric nets',
+            'transformer_passes_per_image': n_steps * n_loops,
+            'timing_includes_diagnostics': bool(diag_recs),
             'batch_size': a.batch_size, 'noise': NOISE_DOC.strip(),
             'torch': torch.__version__, 'manifest': manifests[cf],
         }
-        if diag_dh:
-            dh, du = np.array(diag_dh), np.array(diag_du)  # (N, n_steps, K-1)
-            summary['diagnostics'] = {
-                'rel_dh_mean_per_step_pass': dh.mean(0).tolist(),
-                'rel_du_mean_per_step_pass': du.mean(0).tolist(),
-            }
-            for r, h, u in zip(rows[cf], diag_dh, diag_du):
-                r['rel_dh'], r['rel_du'] = h, u
+        if diag_recs:
+            summary['diagnostics'] = mean_structure([{k: v for k, v in r.items() if k != 'pixel'}
+                                                     for r in diag_recs])
+            pix = [r['pixel'] for r in diag_recs if 'pixel' in r]
+            if pix:
+                summary['diagnostics']['pixel'] = mean_structure(pix)
         os.makedirs(out_base, exist_ok=True)
         atomic_write(os.path.join(out_base, names[cf] + '.jsonl'),
                      ''.join(json.dumps(r, allow_nan=False) + '\n' for r in rows[cf]))
@@ -238,6 +287,10 @@ def main():
     a = parse()
     weight_path, args_json, tag = resolve_checkpoint(a.ckpt, a.step, a.weights)
     tag = a.tag or tag
+    if a.assert_same_backbone:
+        control_path = resolve_checkpoint(a.assert_same_backbone, a.backbone_step, a.backbone_weights)[0]
+        a.backbone_check = backbone_check(weight_path, control_path)  # raises on any difference
+        print(f'backbone identical to {control_path}: {a.backbone_check["n_tensors"]} tensors')
     pipe = None
     metrics = None
     for dataset in a.datasets:
