@@ -153,17 +153,22 @@ def comparisons(tag, control, transitions, control_loops):
 
 
 def check_identities(name, side_a, side_b, ids_a, ids_b, allow_unverified):
-    """One identity per side; equal identities for a same-tag transition. Returns identity_verified."""
+    """One identity per side; equal identities for a same-tag transition. Returns identity_verified.
+
+    The identities that ARE known must be consistent in every case, with or without the override:
+    --allow_unverified_identity only admits units that carry no identity (None); it never lets two
+    known, different checkpoints be averaged or compared as one."""
+    known_a, known_b = ids_a - {None}, ids_b - {None}
+    if len(known_a) > 1 or len(known_b) > 1:
+        raise PairingError(f'{name}: a side mixes checkpoints across seeds/datasets '
+                           f'({len(known_a)} and {len(known_b)} known identities)')
+    if side_a[0] == side_b[0] and known_a and known_b and known_a != known_b:
+        raise PairingError(f'{name}: the two pass counts of tag {side_a[0]} come from different checkpoints')
     if None in ids_a or None in ids_b:
         if not allow_unverified:
             raise PairingError(f'{name}: units without a manifest (no checkpoint identity); '
                                f'pass --allow_unverified_identity to compare them anyway')
         return False
-    if len(ids_a) != 1 or len(ids_b) != 1:
-        raise PairingError(f'{name}: a side mixes checkpoints across seeds/datasets '
-                           f'({len(ids_a)} and {len(ids_b)} identities)')
-    if side_a[0] == side_b[0] and ids_a != ids_b:
-        raise PairingError(f'{name}: the two pass counts of tag {side_a[0]} come from different checkpoints')
     return True
 
 

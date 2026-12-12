@@ -476,6 +476,31 @@ def test_analyze_checkpoint_identity(tmp_path):
     assert all(r['identity_verified'] for r in A.main(_identity_case(tmp_path / 'e', 'w', 'w')))
 
 
+def test_override_never_admits_known_conflicting_identities():
+    """--allow_unverified_identity admits units WITHOUT an identity only; identities that are known
+    must still be consistent (review DG-01, round 2)."""
+    a, b, c = ('wa', 'ja'), ('wb', 'jb'), ('wc', 'jc')
+    same, ctrl = (('T', 1), ('T', 2)), (('T', 4), ('C', 1))
+    for allow in (False, True):
+        # same tag: one pass count partly unidentified, the known parts differ
+        with pytest.raises(A.PairingError, match='different checkpoints'):
+            A.check_identities('x', *same, {None, a}, {b}, allow)
+        # a side with two known identities plus an unidentified unit
+        with pytest.raises(A.PairingError, match='mixes checkpoints'):
+            A.check_identities('x', *same, {None, a, c}, {b}, allow)
+        # the control side mixes two known checkpoints
+        with pytest.raises(A.PairingError, match='mixes checkpoints'):
+            A.check_identities('x', *ctrl, {a}, {None, b, c}, allow)
+        # fully known and consistent
+        assert A.check_identities('x', *same, {a}, {a}, allow) is True
+        assert A.check_identities('x', *ctrl, {a}, {b}, allow) is True   # different tags may differ
+    # consistent known identities with unidentified units: refused without the override, unverified with it
+    for ids_a, ids_b in [({None, a}, {a}), ({None}, {a}), ({None}, {None}), ({a}, {None, a})]:
+        with pytest.raises(A.PairingError, match='no checkpoint identity'):
+            A.check_identities('x', *same, ids_a, ids_b, False)
+        assert A.check_identities('x', *same, ids_a, ids_b, True) is False
+
+
 def test_unit_name_matches_eval_looped():
     import eval_looped as E
     assert A.unit_name(1, 2, 4, 'adain', 50) == E.unit_name(1, 2, 4, 'adain', 50)
