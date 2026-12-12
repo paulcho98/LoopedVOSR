@@ -423,3 +423,28 @@ Changes to the pilot's set A stage [mine]:
 - **Identity:** repo-local `user.name paulcho98`. The machine's global git identity and `gh` logins belong to other people and must not be used. No attribution trailers in commits.
 - **Convention:** commit after each reviewed change and after each stage's results are written into this file, and push. Reviews from now on diff against the last reviewed commit, not against `upstream-base`.
 - **Not tracked:** weights, datasets, the environment, run and evaluation outputs. Before making the repository public: add change notices to the three modified upstream files (Apache-2.0), and remove server paths and scheduling notes from this file and the review transcripts.
+
+### 11.16 External design review (Astra) and what it changes (2026-12-12)
+
+Accepted after discussion with the user. Nothing here changes the decision rule in 11.4.
+
+**Framing.** The objective lets the model ignore the loop (feedback at zero is a valid solution) while the backbone improves by ordinary fine-tuning. The primary quantity is therefore the same-checkpoint gain between pass counts, measured per image with the same noise.
+
+**Analysis**
+- Report three gains separately: fine-tuning (control minus released), recurrent (K passes minus 1 pass, same weights), total (looped at K minus control).
+- Report the recurrent gain per interval: 1→2, 2→4, 4→8, 8→16, and 1→4. Gains confined to 1→2 mean two-pass self-conditioning, not iterative refinement; falling numbers at 8 and 16 mean instability.
+- Statistics: average over the three noise seeds within an image, then bootstrap over source images (several crops share one source image; SA-Text lv1–3 are the same crops at three levels). This does not cover training-run variance.
+- Diagnostics per pass transition, in latent space and on a small decoded subset, split into text and non-text regions: update size `r = |Δ|/|e|`, alignment `a = cos(e, Δ)`, and the exact relative error reduction `G = 2ra − r²`. Also the measured feedback magnitude relative to the anchor, with its spatial distribution.
+- OCR as a secondary analysis: recognition inside ground-truth text regions; character error rate, word accuracy, and wrong/right transitions between pass counts; stratified by text height in the LQ image, length, and degradation level. Recogniser to be chosen.
+
+**Experiments added**
+- **Frozen control plus feedback** (central): freeze the 5,000-step control and train only the feedback modules, depths 2–4. Pass 1 is then exactly the control, so the recurrent gain is the total gain with no run-to-run noise. Freezing the released student would be confounded: under set A the feedback path would absorb the 1.8 dB fine-tuning gain. A null here is a lower bound, since the backbone cannot adapt. If positive, add a parameter-matched single-pass adapter as a control for "extra trainable capacity".
+- **Gradient through the last two passes** on the normalised hidden-state loop, global batch unchanged. LoopMap reports last-pass-only within one point of full unrolling; for output feedback the stop-gradient is the natural design.
+
+**Deferred**
+- HQ − LQ residual feedback. It is not a reparametrisation of output feedback (my first claim was wrong: absorbing the LQ term into the shared input embedding would also change pass 1), but it is close, and it is only worth an arm if frozen output feedback shows gains.
+- Feedback shuffling (correct, zero, shuffled, magnitude-matched random): run once any loop's output measurably depends on the pass count, including harmfully.
+- Observation-consistency error across passes: only on a diagnostic set built with a replayable, seeded degradation. The existing lv1–3 inputs cannot be used; their degradation parameters are unknown.
+- The 3× learning-rate arm drops below the two experiments above.
+
+**GPU order:** checks; fresh control with normalised loop; output feedback with plain loop; frozen control plus feedback (hidden and output variants); two-pass gradient; then sets B and C as the results direct.
