@@ -23,14 +23,15 @@ import os
 import subprocess
 import time
 
-from looped_eval.ocr_common import normalize
+from looped_eval.ocr_common import normalize, validate_instances
 from looped_eval.ocr_regions import score_row, summarize
-from looped_eval.ocr_tair import (CONDA, OLD_ROOT, SPOTTERS, TAIR_DATASETS, TAIR_ROOT, expected_files,
-                                  image_dir_fingerprint, unit_of)
+from looped_eval.ocr_tair import (CONDA, OLD_ROOT, SPOTTERS, TAIR_DATASETS, TAIR_ROOT, UNLINKED_BANNER,
+                                  expected_files, linked_unit)
 from looped_eval.text_regions import ANNOTATIONS, instances_for
 
 SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'tair', 'abcnet_regions.py')
 AGREE_MIN, PROTOCOL_CORRECT_MIN = 0.80, 0.90
+REGION_POLYGON_TOL = 1e-6  # the recogniser echoes the annotation polygon it used
 
 
 def build_command(dataset, image_dir, out_dir, device='cuda', limit=None):
@@ -54,17 +55,14 @@ def collect(regions_jsonl, dataset):
     with open(regions_jsonl, encoding='utf-8') as f:
         raw = [json.loads(line) for line in f]
     stems = sorted({r['stem'] for r in raw})
+    # exactly the annotated instances of these images, once each, with the annotation's string and polygon
+    validate_instances(raw, dataset, stems, 'polygon', REGION_POLYGON_TOL)
     ann = dict(zip(stems, instances_for(dataset, stems)))
     rows = []
     for r in raw:
-        t = ann[r['stem']][r['gt_idx']]
-        if t['text'] != r['gt_text']:
-            raise ValueError(f'{r["stem"]}#{r["gt_idx"]}: recogniser GT {r["gt_text"]!r} != annotation {t["text"]!r}')
-        row = score_row(r['stem'], r['gt_idx'], t, r['pred'], r['confidence'], dataset)
+        row = score_row(r['stem'], r['gt_idx'], ann[r['stem']][r['gt_idx']], r['pred'], r['confidence'], dataset)
         row.update(fit_rms=r['fit_rms'], vertical=r['vertical'], reversed=r['reversed'])
         rows.append(row)
-    if sorted((r['stem'], r['gt_idx']) for r in rows) != sorted((s, i) for s in stems for i in range(len(ann[s]))):
-        raise ValueError('recogniser output does not cover every annotated instance of its images')
     return rows, summarize(rows)
 
 
@@ -91,16 +89,11 @@ def agreement(region_result, tair_result, mode='e2e_none'):
             'passed': a >= AGREE_MIN and (b is None or b >= PROTOCOL_CORRECT_MIN)}
 
 
-def run(dataset, image_dir, out_dir, gpu, device='cuda', limit=None):
+def run(dataset, image_dir, out_dir, gpu, device='cuda', limit=None, allow_unlinked=False):
+    unit, fp = linked_unit(image_dir, dataset, allow_unlinked)
     names = expected_files(dataset)
-    have = sorted(f for f in os.listdir(image_dir) if f.endswith('.png'))
-    if have != names:
-        raise SystemExit(f'{image_dir}: image names differ from {TAIR_DATASETS[dataset][2]}')
     if os.path.exists(os.path.join(out_dir, 'result.json')):
         raise SystemExit(f'{out_dir}/result.json exists; use a new --out')
-    unit = unit_of(image_dir)
-    if unit is not None and unit['dataset'] != dataset:
-        raise SystemExit(f'{image_dir} belongs to a {unit["dataset"]} unit, not {dataset}')
     work = os.path.join(out_dir, 'work')
     os.makedirs(work, exist_ok=False)
     cmd = build_command(dataset, image_dir, out_dir, device, limit)
@@ -112,8 +105,8 @@ def run(dataset, image_dir, out_dir, gpu, device='cuda', limit=None):
         raise SystemExit(f'ABCNet v2 region recognition on {dataset} failed (rc={rc}); see {out_dir}/run.log')
     rows, summary = collect(os.path.join(out_dir, 'regions.jsonl'), dataset)
     res = {'recogniser': 'abcnet_v2_gt_regions', 'dataset': dataset, 'limit': limit, 'summary': summary,
-           'rows': rows, 'unit': unit, 'images': os.path.realpath(image_dir),
-           'images_sha256': image_dir_fingerprint(image_dir, names), 'command': cmd,
+           'rows': rows, 'unit': unit, 'linked': unit is not None, 'n_images': len(names),
+           'images': os.path.realpath(image_dir), 'images_sha256': fp, 'command': cmd,
            'wall_seconds': time.time() - t0}
     tmp = os.path.join(out_dir, 'result.json.tmp')
     with open(tmp, 'w') as f:
@@ -131,8 +124,12 @@ def main(argv=None):
     p.add_argument('--device', default='cuda', choices=['cuda', 'cpu'])
     p.add_argument('--limit', type=int, default=None)
     p.add_argument('--agreement_with', default=None, help='result.json of an ABCNet v2 spotting run on the same images')
+    p.add_argument('--allow_unlinked_images', action='store_true',
+                   help='score an image directory that is not an eval_looped export (result marked unlinked)')
     a = p.parse_args(argv)
-    res = run(a.dataset, a.images, a.out, a.gpu, a.device, a.limit)
+    res = run(a.dataset, a.images, a.out, a.gpu, a.device, a.limit, a.allow_unlinked_images)
+    if not res['linked']:
+        print(UNLINKED_BANNER)
     print(json.dumps(res['summary'], indent=1))
     if a.agreement_with:
         with open(a.agreement_with) as f:

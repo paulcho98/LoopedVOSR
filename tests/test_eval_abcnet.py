@@ -88,6 +88,8 @@ def test_vertical_flag_and_errors():
     assert info['vertical']
     with pytest.raises(ValueError, match='16-point'):
         B.polygon_to_bezier(poly[:10])
+    with pytest.raises(ValueError, match='zero area'):
+        B.polygon_to_bezier([[1.0, 1.0]] * 16)
 
 
 def test_scaling_to_network_input():
@@ -162,10 +164,18 @@ def test_collect_rejects_mismatch(tmp_path):
         lines = [json.loads(x) for x in f]
     bad = tmp_path / 'r.jsonl'
     bad.write_text(''.join(json.dumps(dict(r, gt_text='X') if i == 0 else r) + '\n' for i, r in enumerate(lines)))
-    with pytest.raises(ValueError, match='recogniser GT'):
+    with pytest.raises(ValueError, match='GT text'):
         OB.collect(str(bad), 'satext_lv1')
     bad.write_text(''.join(json.dumps(r) + '\n' for r in lines[1:]))
-    with pytest.raises(ValueError, match='does not cover'):
+    with pytest.raises(ValueError, match='missing'):
+        OB.collect(str(bad), 'satext_lv1')
+    bad.write_text(''.join(json.dumps(r) + '\n' for r in lines + lines[:1]))
+    with pytest.raises(ValueError, match='duplicate'):
+        OB.collect(str(bad), 'satext_lv1')
+    a, b = lines[0], lines[1]  # two instances of one image: swap their polygons
+    bad.write_text(''.join(json.dumps(r) + '\n' for r in [dict(a, polygon=b['polygon']), dict(b, polygon=a['polygon'])]
+                           + lines[2:]))
+    with pytest.raises(ValueError, match='px from annotation'):
         OB.collect(str(bad), 'satext_lv1')
 
 

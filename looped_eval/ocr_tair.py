@@ -26,7 +26,7 @@ import re
 import subprocess
 import time
 
-from looped_eval.ocr_common import prf
+from looped_eval.ocr_common import GT_POINT_TOL, prf, validate_instances
 
 TAIR_ROOT = '/mnt/nvme1n1/hyunbin/TAIR_eval'
 OLD_ROOT = '/mnt/dataset1/hyunbin/TAIR_eval'  # hardcoded in their code and develop installs
@@ -97,19 +97,20 @@ def read_summary_csv(path):
 
 
 def read_instances(details_dir):
-    """Per ground-truth instance outcomes from the per-sample details JSONs."""
+    """Per ground-truth instance outcomes from the per-sample details JSONs. `ned_similarity` is the
+    protocol's 1 - edit / max(len) for matched instances (a similarity, not an error rate)."""
     out = []
     for path in sorted(glob.glob(os.path.join(details_dir, '*.json'))):
         with open(path, encoding='utf-8') as f:
             d = json.load(f)
         stem = os.path.splitext(os.path.basename(d['sample_id']))[0]
         for m in d['matches']:
-            out.append({'stem': stem, 'gt_idx': m['gt_idx'], 'gt_text': m['gt_text'],
+            out.append({'stem': stem, 'gt_idx': m['gt_idx'], 'gt_text': m['gt_text'], 'gt_points': m['gt_points'],
                         'outcome': 'correct' if m['text_exact'] else 'wrong_text', 'correct': bool(m['text_exact']),
-                        'pred': m['det_text'], 'ned': m['ned'], 'iou': m['iou']})
+                        'pred': m['det_text'], 'ned_similarity': m['ned'], 'iou': m['iou']})
         for u in d['unmatched_gt']:
-            out.append({'stem': stem, 'gt_idx': u['gt_idx'], 'gt_text': u['gt_text'], 'outcome': 'missed',
-                        'correct': False, 'pred': None, 'ned': None, 'iou': None})
+            out.append({'stem': stem, 'gt_idx': u['gt_idx'], 'gt_text': u['gt_text'], 'gt_points': u['gt_points'],
+                        'outcome': 'missed', 'correct': False, 'pred': None, 'ned_similarity': None, 'iou': None})
     return sorted(out, key=lambda r: (r['stem'], r['gt_idx']))
 
 
@@ -130,16 +131,23 @@ def collect(out_dir, spotter, dataset, lexicon):
     # ABCNet v2 writes details per lexicon mode into sub-directories; TESTR directly.
     sub = {'testr': {'e2e_full' if lexicon else 'e2e_none': ''},
            'abcnet': {'e2e_none': 'non_lexicon', 'e2e_full': 'lexicon'}}[spotter]
+    lexicon_missing = ('lexicon/pair file not found' in log) or ('lexicon file at' in log and 'was empty' in log)
+    if lexicon_missing:
+        print(f'LEXICON INVALID in {out_dir}: missing or empty lexicon file; e2e_full omitted', flush=True)
+        sub.pop('e2e_full', None)
     modes = {}
     for mode, d in sub.items():
         ddir = os.path.join(out_dir, 'details', d)
         per_image = read_summary_csv(os.path.join(ddir, 'summary.csv'))
-        modes[mode] = {'restricted': restricted(per_image, stems), 'per_image': per_image,
-                       'instances': [r for r in read_instances(ddir) if r['stem'] in stems]}
-    lexicon_missing = ('lexicon/pair file not found' in log) or ('lexicon file at' in log and 'was empty' in log)
+        instances = [r for r in read_instances(ddir) if r['stem'] in stems]
+        # every annotated instance of every scored image, exactly once, with matching string and polygon
+        validate_instances(instances, dataset, {r['stem'] for r in per_image} & stems, 'gt_points', GT_POINT_TOL)
+        modes[mode] = {'restricted': restricted(per_image, stems), 'per_image': per_image, 'instances': instances}
     m = re.search(r'Total inference time: ([0-9:.]+) \(([0-9.]+) s / (?:img|iter)', log)
-    return {'spotter': spotter, 'dataset': dataset, 'lexicon_run': lexicon,
-            'protocol': protocol_numbers(parse_copypaste(log), spotter, lexicon),
+    protocol = protocol_numbers(parse_copypaste(log), spotter, lexicon)
+    if lexicon_missing:
+        protocol.pop('e2e_full', None)
+    return {'spotter': spotter, 'dataset': dataset, 'lexicon_run': lexicon, 'protocol': protocol,
             'lexicon_invalid': bool(lexicon_missing), 'sec_per_image': float(m.group(2)) if m else None,
             'modes': modes}
 
@@ -181,15 +189,45 @@ def unit_of(image_dir):
     m = s.get('manifest') or {}
     return {'tag': s.get('tag'), 'dataset': s.get('dataset'), 'seed': s.get('seed'), 'n_steps': s.get('n_steps'),
             'n_loops': s.get('n_loops'), 'color_fix': s.get('color_fix'),
-            'identity': [m['weights_sha256'], m['args_json_sha256']] if m else None}
+            'identity': [m['weights_sha256'], m['args_json_sha256']] if m else None,
+            'export_images': bool(m.get('export_images')), 'export_sha256': (s.get('export') or {}).get('sha256')}
 
 
-def run(spotter, dataset, image_dir, out_dir, gpu, lexicon=False):
+def linked_unit(image_dir, dataset, allow_unlinked=False):
+    """Checks an image directory before scoring and returns (unit or None, content hash).
+    Refused: an unfinished export (.partial); names differing from the coco json; a directory without
+    an eval_looped unit (unless allow_unlinked: external images, marked unlinked); a unit that did not
+    export images; content whose hash differs from the one recorded in the unit summary at export time."""
+    d = os.path.realpath(image_dir)
+    if d.endswith('.partial'):
+        raise SystemExit(f'{image_dir}: an unfinished export (.partial) is never scored')
     names = expected_files(dataset)
-    have = sorted(f for f in os.listdir(image_dir) if f.endswith('.png'))
+    have = sorted(f for f in os.listdir(d) if f.endswith('.png'))
     if have != names:
         raise SystemExit(f'{image_dir}: image names differ from {TAIR_DATASETS[dataset][2]} '
                          f'({len(set(names) - set(have))} missing, {len(set(have) - set(names))} extra)')
+    fp = image_dir_fingerprint(d, names)
+    unit = unit_of(d)
+    if unit is None:
+        if not allow_unlinked:
+            raise SystemExit(f'{image_dir}: no eval_looped unit next to it (<unit>_export + <unit>.summary.json); '
+                             f'pass --allow_unlinked_images to score external images (marked unlinked)')
+        return None, fp
+    if unit['dataset'] != dataset:
+        raise SystemExit(f'{image_dir} belongs to a {unit["dataset"]} unit, not {dataset}')
+    if not unit['export_images'] or not unit['export_sha256']:
+        raise SystemExit(f'{image_dir}: its unit did not record an image export (manifest.export_images / hash)')
+    if unit['export_sha256'] != fp:
+        raise SystemExit(f'{image_dir}: content hash differs from the one recorded at export time')
+    return unit, fp
+
+
+UNLINKED_BANNER = 'UNLINKED IMAGE DIRECTORY: no eval_looped unit, no checkpoint identity; numbers are not attributable'
+
+
+def run(spotter, dataset, image_dir, out_dir, gpu, lexicon=False, allow_unlinked=False):
+    unit, fp = linked_unit(image_dir, dataset, allow_unlinked)
+    names = expected_files(dataset)
     if os.path.exists(os.path.join(out_dir, 'result.json')):
         raise SystemExit(f'{out_dir}/result.json exists; use a new --out')
     work = os.path.join(out_dir, 'work')
@@ -203,11 +241,8 @@ def run(spotter, dataset, image_dir, out_dir, gpu, lexicon=False):
     if rc != 0:
         raise SystemExit(f'{spotter} on {dataset} failed (rc={rc}); see {out_dir}/run.log')
     res = collect(out_dir, spotter, dataset, lexicon)
-    unit = unit_of(image_dir)
-    if unit is not None and unit['dataset'] != dataset:
-        raise SystemExit(f'{image_dir} belongs to a {unit["dataset"]} unit, not {dataset}')
-    res.update(images=os.path.realpath(image_dir), images_sha256=image_dir_fingerprint(image_dir, names), unit=unit,
-               registered_name=name, command=cmd, wall_seconds=time.time() - t0)
+    res.update(images=os.path.realpath(image_dir), images_sha256=fp, unit=unit, linked=unit is not None,
+               n_images=len(names), registered_name=name, command=cmd, wall_seconds=time.time() - t0)
     tmp = os.path.join(out_dir, 'result.json.tmp')
     with open(tmp, 'w') as f:
         json.dump(res, f, indent=1, allow_nan=False)
@@ -223,8 +258,14 @@ def main(argv=None):
     p.add_argument('--out', required=True)
     p.add_argument('--gpu', required=True)
     p.add_argument('--lexicon', action='store_true', help='TESTR only: lexicon-constrained run')
+    p.add_argument('--allow_unlinked_images', action='store_true',
+                   help='score an image directory that is not an eval_looped export (result marked unlinked)')
     a = p.parse_args(argv)
-    res = run(a.spotter, a.dataset, a.images, a.out, a.gpu, a.lexicon)
+    res = run(a.spotter, a.dataset, a.images, a.out, a.gpu, a.lexicon, a.allow_unlinked_images)
+    if not res['linked']:
+        print(UNLINKED_BANNER)
+    if res['lexicon_invalid']:
+        print('LEXICON INVALID: e2e_full not reported')
     print(json.dumps({'protocol': res['protocol'],
                       'restricted': {m: v['restricted'] for m, v in res['modes'].items()}}, indent=1))
 

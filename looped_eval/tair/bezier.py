@@ -60,8 +60,10 @@ def polygon_to_bezier(polygon):
     {'reversed': bool, 'fit_rms': rms distance of the polygon points to their fitted curves,
      'vertical': top chord steeper than 45 degrees}."""
     p = np.asarray(polygon, dtype=np.float64)
-    if p.shape != (16, 2):
-        raise ValueError(f'expected a 16-point polygon, got {p.shape}')
+    if p.shape != (16, 2) or not np.isfinite(p).all():
+        raise ValueError(f'expected a 16-point polygon of finite coordinates, got shape {p.shape}')
+    if signed_area(p) == 0:
+        raise ValueError('polygon has zero area')
     reversed_ = signed_area(p) < 0
     if reversed_:
         p = p[::-1]

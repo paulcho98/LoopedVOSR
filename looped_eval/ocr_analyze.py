@@ -10,6 +10,8 @@ Region recognition (looped_eval.ocr_regions rows): accuracy difference over scor
 the same cluster bootstrap, and the same transition tables.
 
   python -m looped_eval.ocr_analyze --a run1/result.json --b run4/result.json [--mode e2e_none] --out x.json
+Either kind of result.json (spotting or region recognition) is accepted; both runs must be the same
+kind. Outputs carry both sides' provenance and the direction A -> B (see check_pairing).
 """
 import argparse
 import json
@@ -43,27 +45,62 @@ def tables(rows_a, rows_b):
             **{by: transition_table(rows_a, rows_b, by) for by in STRATA}}
 
 
-def check_units(res_a, res_b, same_checkpoint=True, allow_unverified=False):
-    """Both runs must come from eval_looped units with a checkpoint identity, the same seed, steps and
-    colour fix, and (same_checkpoint) the same identity. Returns identity_verified."""
+PAIR_KEYS = ('dataset', 'seed', 'n_steps', 'color_fix')
+
+
+def provenance(res, path=None):
+    u = res.get('unit') or {}
+    return {'path': path, 'linked': bool(res.get('unit')), 'tag': u.get('tag'), 'identity': u.get('identity'),
+            'seed': u.get('seed'), 'n_steps': u.get('n_steps'), 'n_loops': u.get('n_loops'),
+            'color_fix': u.get('color_fix'), 'images_sha256': res.get('images_sha256'),
+            'scorer': res.get('spotter') or res.get('recogniser')}
+
+
+def check_pairing(res_a, res_b, same_checkpoint=True, allow_unverified_identity=False, allow_unlinked=False):
+    """Every available pairing field is checked first, in every case; overrides only relax what is
+    missing. Units must agree on dataset, seed, steps and colour fix; known checkpoint identities must
+    agree for a same-checkpoint comparison (even with the identity override), whose pass counts must
+    differ; a run compared with itself is an error. A run without an eval_looped unit needs
+    allow_unlinked; a unit without a checkpoint identity needs allow_unverified_identity.
+    Returns {'pairing_verified', 'identity_verified'}."""
+    if res_a is res_b:
+        raise ValueError('comparing a run with itself')
     ua, ub = res_a.get('unit'), res_b.get('unit')
-    if not (ua and ub and ua['identity'] and ub['identity']):
-        if allow_unverified:
-            return False
-        raise ValueError('a run has no eval_looped unit identity; pass allow_unverified=True to compare anyway')
-    for k in ('seed', 'n_steps', 'color_fix', 'dataset'):
+    if res_a.get('images_sha256') and res_a.get('images_sha256') == res_b.get('images_sha256') and ua == ub:
+        raise ValueError('comparing a run with itself (same images and unit)')
+    if ua is None or ub is None:
+        if not allow_unlinked:
+            raise ValueError('a run has no eval_looped unit (no pairing metadata); pass allow_unlinked to compare it')
+        return {'pairing_verified': False, 'identity_verified': False}
+    for k in PAIR_KEYS:
         if ua[k] != ub[k]:
             raise ValueError(f'runs come from units with different {k}: {ua[k]} vs {ub[k]}')
-    if same_checkpoint and ua['identity'] != ub['identity']:
-        raise ValueError('runs come from different checkpoints')
-    return True
+    ia, ib = ua.get('identity'), ub.get('identity')
+    if same_checkpoint:
+        if ia and ib and ia != ib:
+            raise ValueError('runs come from different checkpoints')
+        if ua.get('n_loops') == ub.get('n_loops'):
+            raise ValueError(f'same-checkpoint comparison needs distinct pass counts (both {ua["n_loops"]})')
+    verified = bool(ia and ib)
+    if not verified and not allow_unverified_identity:
+        raise ValueError('a run has no checkpoint identity; pass allow_unverified_identity to compare anyway')
+    return {'pairing_verified': True, 'identity_verified': verified}
 
 
-def compare_tair(res_a, res_b, mode='e2e_none', n_boot=10000, seed=0, same_checkpoint=True, allow_unverified=False):
+def _header(res_a, res_b, paths, checks):
+    return {'direction': 'A -> B (differences are B minus A)', 'a': provenance(res_a, paths[0]),
+            'b': provenance(res_b, paths[1]), **checks}
+
+
+def compare_tair(res_a, res_b, mode='e2e_none', n_boot=10000, seed=0, same_checkpoint=True,
+                 allow_unverified=False, allow_unlinked=False, paths=(None, None)):
     for k in ('spotter', 'dataset'):
         if res_a[k] != res_b[k]:
             raise ValueError(f'runs differ in {k}: {res_a[k]} vs {res_b[k]}')
-    verified = check_units(res_a, res_b, same_checkpoint, allow_unverified)
+    for r in (res_a, res_b):
+        if mode not in r['modes'] or (mode == 'e2e_full' and r.get('lexicon_invalid')):
+            raise ValueError(f'{mode} is not available in a run (lexicon invalid or not scored)')
+    checks = check_pairing(res_a, res_b, same_checkpoint, allow_unverified, allow_unlinked)
     ma, mb = res_a['modes'][mode], res_b['modes'][mode]
     pa = {r['stem']: r for r in ma['per_image']}
     pb = {r['stem']: r for r in mb['per_image']}
@@ -75,7 +112,7 @@ def compare_tair(res_a, res_b, mode='e2e_none', n_boot=10000, seed=0, same_check
     cb = [[pb[s]['e2e_correct'], pb[s]['det_care'], pb[s]['gt_care']] for s in keep]
     ds = res_a['dataset']
     ra, rb = with_strata(ma['instances'], ds), with_strata(mb['instances'], ds)
-    return {'spotter': res_a['spotter'], 'dataset': ds, 'mode': mode, 'identity_verified': verified,
+    return {**_header(res_a, res_b, paths, checks), 'spotter': res_a['spotter'], 'dataset': ds, 'mode': mode,
             'e2e_hmean_diff': cluster_bootstrap_prf_diff(ca, cb, [source_of(s, ds) for s in keep], n_boot, seed),
             'transitions': tables(ra, rb)}
 
@@ -91,6 +128,17 @@ def compare_region_rows(rows_a, rows_b, dataset, n_boot=10000, seed=0):
             'transitions': tables([ia[k] for k in keys], [ib[k] for k in keys])}
 
 
+def compare_regions(res_a, res_b, n_boot=10000, seed=0, same_checkpoint=True, allow_unverified=False,
+                    allow_unlinked=False, paths=(None, None)):
+    """Two region-recognition results (looped_eval.ocr_abcnet result.json)."""
+    for k in ('recogniser', 'dataset'):
+        if res_a[k] != res_b[k]:
+            raise ValueError(f'runs differ in {k}: {res_a[k]} vs {res_b[k]}')
+    checks = check_pairing(res_a, res_b, same_checkpoint, allow_unverified, allow_unlinked)
+    return {**_header(res_a, res_b, paths, checks), 'recogniser': res_a['recogniser'], 'dataset': res_a['dataset'],
+            **compare_region_rows(res_a['rows'], res_b['rows'], res_a['dataset'], n_boot, seed)}
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     p.add_argument('--a', required=True, help='result.json of run A (e.g. 1 pass)')
@@ -100,14 +148,28 @@ def main(argv=None):
     p.add_argument('--out', default=None)
     p.add_argument('--control', action='store_true', help='B is a different (control) checkpoint')
     p.add_argument('--allow_unverified_identity', action='store_true')
+    p.add_argument('--allow_unlinked', action='store_true', help='runs without eval_looped units (marked)')
     a = p.parse_args(argv)
+    if os.path.realpath(a.a) == os.path.realpath(a.b):
+        raise SystemExit('comparing a result with itself')
     with open(a.a) as f:
         ra = json.load(f)
     with open(a.b) as f:
         rb = json.load(f)
-    res = compare_tair(ra, rb, a.mode, a.n_boot, same_checkpoint=not a.control,
-                       allow_unverified=a.allow_unverified_identity)
-    print(json.dumps({k: res[k] for k in ('spotter', 'dataset', 'mode', 'e2e_hmean_diff')}, indent=1))
+    kw = dict(same_checkpoint=not a.control, allow_unverified=a.allow_unverified_identity,
+              allow_unlinked=a.allow_unlinked, paths=(os.path.realpath(a.a), os.path.realpath(a.b)))
+    if 'spotter' in ra:
+        res = compare_tair(ra, rb, a.mode, a.n_boot, **kw)
+        head = res['e2e_hmean_diff']
+    else:
+        res = compare_regions(ra, rb, a.n_boot, **kw)
+        head = res['accuracy_diff']
+    if not res['pairing_verified']:
+        print('UNLINKED RUN(S): pairing and checkpoint identity not verified')
+    elif not res['identity_verified']:
+        print('CHECKPOINT IDENTITY NOT VERIFIED')
+    print(json.dumps({k: res[k] for k in ('direction', 'a', 'b')}, indent=1))
+    print(json.dumps(head, indent=1))
     print(json.dumps(res['transitions']['all'], indent=1))
     if a.out:
         with open(a.out, 'w') as f:

@@ -21,8 +21,8 @@ with the same process-local path translation and no bytecode. Steps:
      Confidence: the protocol has none for a given region (its score is the detector's). We record
      the geometric mean of the decoder's per-step max probability over the steps up to and including
      the first end token (log-probabilities captured by a forward hook on the attention decoder).
-Writes one JSON line per instance: stem, gt_idx, gt_text, pred, confidence, rec (indices), bezier
-(network-input coordinates), fit_rms, vertical, reversed.
+Writes one JSON line per instance: stem, gt_idx, gt_text, polygon (as read from the annotations), pred,
+confidence, rec (indices), bezier (network-input coordinates), fit_rms, vertical, reversed.
 Python 3.8 compatible.
 """
 import argparse
@@ -150,7 +150,8 @@ def main():
             lp = torch.stack(steps, 0)  # (25 steps, N, 97)
             assert torch.equal(lp.argmax(-1).t().to(recs.dtype), recs), 'hooked log-probs disagree with recs'
             for i, (t, (b, info)) in enumerate(zip(inst, fitted)):
-                row = {'stem': stem, 'gt_idx': i, 'gt_text': t['text'], 'pred': evaluator.decode(recs[i]),
+                row = {'stem': stem, 'gt_idx': i, 'gt_text': t['text'], 'polygon': t['polygon'],
+                       'pred': evaluator.decode(recs[i]),
                        'confidence': confidence(lp[:, i].tolist()), 'rec': [int(c) for c in recs[i]],
                        'bezier': [float(v) for v in top[i].cpu()], 'scale': [sx, sy], **info}
                 fout.write(json.dumps(row, ensure_ascii=False) + '\n')

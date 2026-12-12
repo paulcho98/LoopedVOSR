@@ -12,23 +12,14 @@ A recogniser is any callable: list of HxWx3 uint8 crops -> list of (text, confid
 import cv2
 import numpy as np
 
-from looped_eval.ocr_common import cer, normalize, strata, word_correct
+from looped_eval.ocr_common import check_polygon, corpus_cer, edits, normalize, strata, word_correct
 from looped_eval.text_regions import instances_for
 
 
 def rectify(img, polygon, out_h=32, max_w=1024):
-    """Rectified crop (out_h, W, 3) uint8 of a 16-point text polygon; other point counts use the
-    minimum-area rectangle."""
-    p = np.asarray(polygon, dtype=np.float32)
-    if len(p) != 16:
-        rect = cv2.minAreaRect(p)
-        box = cv2.boxPoints(rect)
-        # order: top-left, top-right, bottom-right, bottom-left along the longer side
-        s, d = box.sum(1), np.diff(box, axis=1).ravel()
-        tl, br, tr, bl = box[np.argmin(s)], box[np.argmax(s)], box[np.argmin(d)], box[np.argmax(d)]
-        top, bottom = np.stack([tl, tr]), np.stack([bl, br])
-    else:
-        top, bottom = p[:8], p[8:][::-1]
+    """Rectified crop (out_h, W, 3) uint8 of a 16-point text polygon (anything else is an error)."""
+    p = check_polygon(polygon).astype(np.float32)
+    top, bottom = p[:8], p[8:][::-1]
     strips = []
     for i in range(len(top) - 1):
         q = np.stack([top[i], top[i + 1], bottom[i + 1], bottom[i]]).astype(np.float32)
@@ -68,10 +59,12 @@ def score_row(stem, gt_idx, instance, pred, conf, dataset, include_out_of_charse
     """One per-instance row (the format ocr_analyze consumes) from a ground-truth instance and a prediction."""
     st = strata(instance, dataset)
     scored = st['in_charset'] or include_out_of_charset
+    e, n = edits(instance['text'], pred)
     return {'stem': stem, 'gt_idx': gt_idx, 'gt_text': instance['text'], 'gt_norm': normalize(instance['text']),
             'pred': pred, 'pred_norm': normalize(pred), 'confidence': float(conf),
             'correct': bool(word_correct(instance['text'], pred)) if scored else None,
-            'cer': cer(instance['text'], pred) if scored else None, **st}
+            'edits': e if scored else None, 'ref_len': n if scored else None,
+            'instance_ned': e / max(1, n) if scored else None, **st}
 
 
 def summarize(rows):
@@ -79,6 +72,7 @@ def summarize(rows):
     return {'n_instances': len(rows), 'n_scored': len(scored),
             'n_out_of_charset': sum(1 for r in rows if not r['in_charset']),
             'word_accuracy': float(np.mean([r['correct'] for r in scored])) if scored else None,
-            'cer': float(np.mean([r['cer'] for r in scored])) if scored else None,
+            'cer': corpus_cer([(r['edits'], r['ref_len']) for r in scored]) if scored else None,
+            'mean_instance_ned': float(np.mean([r['instance_ned'] for r in scored])) if scored else None,
             'normalisation': 'NFKC, upper-case, strip surrounding whitespace and the TAIR special characters '
                              '!?.:,*"()·[]/\' at both ends; inner punctuation kept; non-ASCII ground truth excluded'}

@@ -9,6 +9,13 @@ then leading and trailing characters from the TAIR protocol's special set !?.:,*
 (repeatedly) from both strings; inner punctuation and spaces are kept. A ground truth with a
 character outside printable ASCII is "out of charset" (the recognisers and the TAIR protocol emit
 ASCII only); such instances are recorded but excluded from accuracy and CER by default.
+
+CER is a corpus rate: sum of edit distances / sum of reference lengths (normalised strings). The
+per-instance ratio edit / max(1, reference length) is kept as `instance_ned`; its mean is reported
+as `mean_instance_ned`, never as CER.
+
+Polygons: every annotation is a 16-point polygon (8 top points in reading direction, then 8 bottom
+points in reverse); anything else is an error (check_polygon).
 """
 import unicodedata
 
@@ -43,26 +50,74 @@ def levenshtein(a, b):
     return prev[-1]
 
 
-def cer(gt, pred):
-    """Character error rate of normalised strings: edit distance / max(1, len(gt))."""
+def edits(gt, pred):
+    """(edit distance, reference length) of the normalised strings; a missing prediction is ''."""
     g, p = normalize(gt), normalize(pred)
-    return levenshtein(g, p) / max(1, len(g))
+    return levenshtein(g, p), len(g)
+
+
+def corpus_cer(pairs):
+    """Corpus character error rate from (edits, reference length) pairs: sum(edits) / sum(lengths)."""
+    e = sum(x for x, _ in pairs)
+    n = sum(y for _, y in pairs)
+    return e / n if n else None
+
+
+def check_polygon(polygon):
+    """A 16-point polygon of finite coordinates with non-zero area, as float64 (16, 2)."""
+    p = np.asarray(polygon, dtype=np.float64)
+    if p.shape != (16, 2) or not np.isfinite(p).all():
+        raise ValueError(f'expected 16 finite (x, y) points, got shape {p.shape}')
+    x, y = p[:, 0], p[:, 1]
+    if abs(np.sum(x * np.roll(y, -1) - np.roll(x, -1) * y)) == 0:
+        raise ValueError('polygon has zero area')
+    return p
+
+
+def polygon_distance(points, polygon):
+    """Symmetric max nearest-point distance between two point sets (e.g. protocol GT points, which are
+    rounded to integers, and an annotation polygon)."""
+    a = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+    b = np.asarray(polygon, dtype=np.float64).reshape(-1, 2)
+    d = np.linalg.norm(a[:, None] - b[None], axis=2)
+    return float(max(d.min(1).max(), d.min(0).max()))
 
 
 def word_correct(gt, pred):
     return pred is not None and normalize(gt) == normalize(pred)
 
 
+GT_POINT_TOL = 1.0  # px: the protocol's GT zip rounds polygon points to integers (max 0.7 px measured)
+
+
+def validate_instances(rows, dataset, stems, points_key, tol):
+    """Per-instance rows must be exactly the annotated instances of `stems`: no duplicates, none missing
+    or extra, and each row's ground-truth string and polygon (rows[points_key], within `tol` px) must
+    match annotation instance gt_idx of its image (strings alone repeat within 84 SA-Text images)."""
+    from looped_eval.text_regions import instances_for
+    stems = sorted(stems)
+    ann = dict(zip(stems, instances_for(dataset, stems)))
+    keys = [(r['stem'], r['gt_idx']) for r in rows]
+    if len(set(keys)) != len(keys):
+        raise ValueError(f'duplicate instances: {sorted(k for k in set(keys) if keys.count(k) > 1)[:3]}')
+    expected = {(st, i) for st in stems for i in range(len(ann[st]))}
+    missing, extra = sorted(expected - set(keys)), sorted(set(keys) - expected)
+    if missing or extra:
+        raise ValueError(f'instance set differs from the annotations: missing {missing[:3]}, extra {extra[:3]}')
+    for r in rows:
+        t = ann[r['stem']][r['gt_idx']]
+        if t['text'] != r['gt_text']:
+            raise ValueError(f'{r["stem"]}#{r["gt_idx"]}: GT text {r["gt_text"]!r} != annotation {t["text"]!r}')
+        d = polygon_distance(r[points_key], t['polygon'])
+        if d > tol:
+            raise ValueError(f'{r["stem"]}#{r["gt_idx"]}: GT polygon is {d:.2f} px from annotation instance {r["gt_idx"]}')
+
+
 def text_height(polygon):
     """Height along the text of a 16-point polygon (8 top points, then 8 bottom points in reverse):
-    mean distance between top point i and bottom point 15 - i. Other point counts: the shorter side
-    of the minimum-area rectangle."""
-    p = np.asarray(polygon, dtype=np.float64)
-    if len(p) == 16:
-        return float(np.linalg.norm(p[:8] - p[::-1][:8], axis=1).mean())
-    import cv2
-    (_, _), (w, h), _ = cv2.minAreaRect(p.astype(np.float32))
-    return float(min(w, h))
+    mean distance between top point i and bottom point 15 - i."""
+    p = check_polygon(polygon)
+    return float(np.linalg.norm(p[:8] - p[::-1][:8], axis=1).mean())
 
 
 def _bin(v, edges, fmt):

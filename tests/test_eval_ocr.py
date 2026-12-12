@@ -24,6 +24,7 @@ from looped_eval import ocr_tair as O  # noqa: E402
 from looped_eval import ocr_regions as R  # noqa: E402
 from looped_eval import ocr_analyze as OA  # noqa: E402
 from looped_eval import text_regions as T  # noqa: E402
+from looped_eval.tair import bezier as B  # noqa: E402
 
 FIX_STEMS = ['sa_827563_crop_0', 'sa_827622_crop_0', 'sa_828073_crop_1']
 
@@ -126,8 +127,34 @@ def test_normalisation_and_cer():
     assert C.normalize("(mike's)") == "MIKE'S"  # outer punctuation removed, inner kept
     assert C.word_correct('Hotel.', 'HOTEL') and not C.word_correct('Hotel', None)
     assert C.levenshtein('kitten', 'sitting') == 3
-    assert C.cer('ABCD', 'ABXD') == pytest.approx(0.25) and C.cer('', 'A') == 1.0
+    assert C.edits('ABCD', 'ABXD') == (1, 4) and C.edits('A', None) == (1, 1)
     assert not C.in_charset('ГАЗПРОМ') and C.in_charset('54,462')
+
+
+def test_corpus_cer_is_not_a_mean_of_ratios():
+    # two words: 'AB' read as 'AX' (1 edit of 2), 'C' read correctly (0 of 1): corpus CER 1/3, not 1/4
+    rows = [R.score_row('sa_1_crop_0', i, {'text': g, 'polygon': _rect(10 * i)}, p, 1.0, 'satext_lv1')
+            for i, (g, p) in enumerate([('AB', 'AX'), ('C', 'C')])]
+    s = R.summarize(rows)
+    assert s['cer'] == pytest.approx(1 / 3) and s['mean_instance_ned'] == pytest.approx(0.25)
+    assert [(r['edits'], r['ref_len']) for r in rows] == [(1, 2), (0, 1)]
+    assert C.corpus_cer([]) is None
+
+
+def _rect(y0, x0=10, w=80, h=20):
+    return [[x0 + w * i / 7, y0] for i in range(8)] + [[x0 + w * i / 7, y0 + h] for i in range(8)][::-1]
+
+
+def test_only_16_point_polygons():
+    img = np.zeros((64, 64, 3), np.uint8)
+    good = _rect(10, w=40)
+    for bad in (good[:4], good[:15], good + [[1, 1]], [[float('nan'), 0]] + good[1:], [[5, 5]] * 16):
+        with pytest.raises(ValueError):
+            R.rectify(img, bad)
+        with pytest.raises(ValueError):
+            C.text_height(bad)
+        with pytest.raises(ValueError):
+            B.polygon_to_bezier(bad)
 
 
 def test_text_height_and_strata():
@@ -180,21 +207,44 @@ def test_compare_tair_end_to_end_synthetic():
                               'det_correct': len(ok)})
             inst += [{'stem': s, 'gt_idx': i, 'gt_text': t['text'], 'correct': c, 'pred': t['text'] if c else None,
                       'outcome': 'correct' if c else 'missed'} for i, (t, c) in enumerate(zip(ann[s], ok))]
-        unit = {'seed': 0, 'n_steps': 1, 'color_fix': 'adain', 'dataset': 'satext_lv1', 'identity': ['w', 'j']}
+        unit = {'seed': 0, 'n_steps': 1, 'n_loops': 1, 'color_fix': 'adain', 'dataset': 'satext_lv1',
+                'identity': ['w', 'j']}
         return {'spotter': 'testr', 'dataset': 'satext_lv1', 'unit': unit,
                 'modes': {'e2e_none': {'per_image': per_image, 'instances': inst}}}
     a, b = res(False), res(True)
-    out = OA.compare_tair(a, b, n_boot=200)
-    assert out['identity_verified'] is True
+    a['images_sha256'], b['images_sha256'] = 'ha', 'hb'
+    b['unit'] = dict(b['unit'], n_loops=4, tag='T')
+    out = OA.compare_tair(a, b, n_boot=200, paths=('/r/a.json', '/r/b.json'))
+    assert out['identity_verified'] is True and out['pairing_verified'] is True
+    assert out['direction'].startswith('A -> B') and out['a']['n_loops'] == 1 and out['b']['n_loops'] == 4
+    assert out['a']['path'] == '/r/a.json' and out['b']['images_sha256'] == 'hb' and out['b']['tag'] == 'T'
     other = dict(b, unit=dict(b['unit'], identity=['w2', 'j']))
     with pytest.raises(ValueError, match='different checkpoints'):
         OA.compare_tair(a, other, n_boot=10)
+    with pytest.raises(ValueError, match='different checkpoints'):  # the identity override never admits this
+        OA.compare_tair(a, other, n_boot=10, allow_unverified=True)
     assert OA.compare_tair(a, other, n_boot=10, same_checkpoint=False)['identity_verified'] is True
-    with pytest.raises(ValueError, match='different seed'):
-        OA.compare_tair(a, dict(b, unit=dict(b['unit'], seed=1)), n_boot=10)
-    with pytest.raises(ValueError, match='no eval_looped unit identity'):
-        OA.compare_tair(a, dict(b, unit=None), n_boot=10)
-    assert OA.compare_tair(a, dict(b, unit=None), n_boot=10, allow_unverified=True)['identity_verified'] is False
+    for k, v in (('seed', 1), ('n_steps', 2), ('color_fix', 'wavelet')):  # refused even with every override
+        with pytest.raises(ValueError, match=f'different {k}'):
+            OA.compare_tair(a, dict(b, unit=dict(b['unit'], **{k: v})), n_boot=10, allow_unverified=True,
+                            allow_unlinked=True)
+    with pytest.raises(ValueError, match='distinct pass counts'):
+        OA.compare_tair(a, dict(b, unit=dict(b['unit'], n_loops=1)), n_boot=10)
+    with pytest.raises(ValueError, match='itself'):
+        OA.compare_tair(a, a, n_boot=10)
+    with pytest.raises(ValueError, match='itself'):
+        OA.compare_tair(a, dict(a), n_boot=10)
+    no_id = dict(b, unit=dict(b['unit'], identity=None))
+    with pytest.raises(ValueError, match='no checkpoint identity'):
+        OA.compare_tair(a, no_id, n_boot=10)
+    r = OA.compare_tair(a, no_id, n_boot=10, allow_unverified=True)
+    assert r['identity_verified'] is False and r['pairing_verified'] is True
+    with pytest.raises(ValueError, match='no eval_looped unit'):
+        OA.compare_tair(a, dict(b, unit=None), n_boot=10, allow_unverified=True)
+    r = OA.compare_tair(a, dict(b, unit=None), n_boot=10, allow_unlinked=True)
+    assert r['pairing_verified'] is False and r['identity_verified'] is False and r['b']['linked'] is False
+    with pytest.raises(ValueError, match='e2e_full'):
+        OA.compare_tair(a, b, mode='e2e_full', n_boot=10)
     t = out['transitions']['all']
     assert t['wrong->right'] + t['right->wrong'] == 1000  # instance 0 of every image flipped
     assert sum(t.values()) == 2206 and set(out['transitions']) == {'all', 'height_bin', 'length_bin', 'kind', 'level'}
@@ -232,7 +282,7 @@ def test_region_ocr_with_fake_recogniser(tmp_path, monkeypatch):
         return [('ab', 0.9), ('XX', 0.5), ('1', 0.4)]
     rows = R.region_ocr({'sa_1_crop_0': np.zeros((64, 64, 3), np.uint8)}, 'toy', fake)
     assert [r['correct'] for r in rows] == [True, None, False] and all(h == 32 for h, _, _ in seen)
-    assert rows[2]['cer'] == 1.0 and rows[1]['in_charset'] is False
+    assert rows[2]['instance_ned'] == 1.0 and rows[1]['in_charset'] is False and rows[1]['edits'] is None
     s = R.summarize(rows)
     assert s['n_scored'] == 2 and s['word_accuracy'] == 0.5 and s['n_out_of_charset'] == 1
     other = [dict(r, correct=(not r['correct']) if r['correct'] is not None else None) for r in rows]
@@ -254,10 +304,12 @@ def test_export_images_all_and_named(tmp_path, monkeypatch):
     assert sorted(os.listdir(out / 'seed0_steps1_loops1_nofix_export')) == ['a.png', 'b.png', 'c.png']
     assert not (out / 'seed1_steps1_loops1_nofix_export').exists()  # seed 0 only
     s0 = json.loads((out / 'seed0_steps1_loops1_nofix.summary.json').read_text())
-    assert s0['manifest']['export_images'] is True and s0['export_dir'].endswith('_export')
-    u = O.unit_of(s0['export_dir'])  # the OCR runner finds the unit (and its checkpoint) from the export dir
-    assert u['seed'] == 0 and u['n_loops'] == 1 and u['identity'] == [s0['manifest']['weights_sha256'],
-                                                                     s0['manifest']['args_json_sha256']]
+    ex = s0['export']
+    assert s0['manifest']['export_images'] is True and ex['dir'].endswith('_export') and ex['n_images'] == 3
+    assert ex['sha256'] == O.image_dir_fingerprint(ex['dir'], ['a.png', 'b.png', 'c.png'])
+    unit, fp = O.linked_unit(ex['dir'], 'toy')  # the OCR runners find and verify the unit before scoring
+    assert unit['seed'] == 0 and unit['n_loops'] == 1 and fp == ex['sha256']
+    assert unit['identity'] == [s0['manifest']['weights_sha256'], s0['manifest']['args_json_sha256']]
     assert O.unit_of(str(tmp_path)) is None
     s1 = json.loads((out / 'seed1_steps1_loops1_nofix.summary.json').read_text())
     assert s1['manifest']['export_images'] is False
@@ -278,11 +330,119 @@ def test_export_name_check_against_coco(tmp_path, monkeypatch):
     for s in ('a', 'z'):
         (part / f'{s}.png').write_bytes(b'')
     with pytest.raises(AssertionError, match='not in the TAIR coco json'):
-        E.finish_export(str(part), 'toy2', ['a', 'z'])
+        E.check_export(str(part), 'toy2', ['a', 'z'])
     with pytest.raises(AssertionError, match='unexpected export contents'):
-        E.finish_export(str(part), 'toy2', ['a'])
+        E.check_export(str(part), 'toy2', ['a'])
     os.remove(part / 'z.png')
     for s in ('b', 'c'):
-        (part / f'{s}.png').write_bytes(b'')
-    final = E.finish_export(str(part), 'toy2', ['a', 'b', 'c'])
-    assert final.endswith('u_export') and sorted(os.listdir(final)) == ['a.png', 'b.png', 'c.png']
+        (part / f'{s}.png').write_bytes(s.encode())
+    ex = E.check_export(str(part), 'toy2', ['a', 'b', 'c'])
+    assert ex['dir'].endswith('u_export') and ex['n_images'] == 3
+    assert E.finish_export(ex) == ex['dir'] and sorted(os.listdir(ex['dir'])) == ['a.png', 'b.png', 'c.png']
+
+
+def _exported_unit(tmp_path, monkeypatch):
+    import test_eval_core as TC
+    E, fake, argv = TC._fake_setup(tmp_path, monkeypatch)
+    (tmp_path / 'coco.json').write_text(json.dumps({'images': [{'file_name': f'{s}.png'} for s in 'abc']}))
+    for mod in (O, E):
+        monkeypatch.setitem(mod.TAIR_DATASETS, 'toy', ('samtext_lv1', 'samtext', str(tmp_path / 'coco.json')))
+    TC._run(E, monkeypatch, argv + ['--export_images'])
+    out = tmp_path / 'out' / 'ck_ema' / 'toy'
+    return E, TC, argv, out, out / 'seed0_steps1_loops1_nofix_export'
+
+
+def test_runners_refuse_bad_image_dirs_before_scoring(tmp_path, monkeypatch):
+    from looped_eval import ocr_abcnet as OB
+    E, TC, argv, out, ex = _exported_unit(tmp_path, monkeypatch)
+    calls = []
+    monkeypatch.setattr(O.subprocess, 'call', lambda *a, **k: calls.append(a) or 0)
+    # tampered after export
+    (ex / 'b.png').write_bytes(b'changed')
+    for runner in (lambda: O.run('testr', 'toy', str(ex), str(tmp_path / 'o1'), 0),
+                   lambda: OB.run('toy', str(ex), str(tmp_path / 'o2'), 0)):
+        with pytest.raises(SystemExit, match='content hash differs'):
+            runner()
+    # re-used elsewhere (copied away from its unit): no linked unit
+    import shutil
+    shutil.copytree(ex, tmp_path / 'copy_export')
+    with pytest.raises(SystemExit, match='no eval_looped unit'):
+        O.run('testr', 'toy', str(tmp_path / 'copy_export'), str(tmp_path / 'o3'), 0)
+    # an unfinished export
+    shutil.copytree(ex, tmp_path / 'x_export.partial')
+    with pytest.raises(SystemExit, match='partial'):
+        O.run('testr', 'toy', str(tmp_path / 'x_export.partial'), str(tmp_path / 'o4'), 0, allow_unlinked=True)
+    assert calls == [] and not (tmp_path / 'o1').exists()
+
+
+def test_unlinked_override_marks_result(tmp_path, monkeypatch, capsys):
+    E, TC, argv, out, ex = _exported_unit(tmp_path, monkeypatch)
+    import shutil
+    shutil.copytree(ex, tmp_path / 'ext')
+    monkeypatch.setattr(O.subprocess, 'call', lambda *a, **k: 0)
+    monkeypatch.setattr(O, 'collect', lambda *a, **k: {'protocol': {}, 'modes': {}, 'lexicon_invalid': False})
+    O.main(['--images', str(tmp_path / 'ext'), '--dataset', 'toy', '--spotter', 'testr', '--out',
+            str(tmp_path / 'o'), '--gpu', '0', '--allow_unlinked_images'])
+    res = json.loads((tmp_path / 'o' / 'result.json').read_text())
+    assert res['linked'] is False and res['unit'] is None
+    assert O.UNLINKED_BANNER in capsys.readouterr().out
+    # a linked export scores as linked
+    O.main(['--images', str(ex), '--dataset', 'toy', '--spotter', 'testr', '--out', str(tmp_path / 'o2'), '--gpu', '0'])
+    assert json.loads((tmp_path / 'o2' / 'result.json').read_text())['linked'] is True
+
+
+def test_export_rename_happens_after_summary(tmp_path, monkeypatch):
+    E, TC, argv, out, ex = _exported_unit(tmp_path, monkeypatch)
+    # simulate a crash between the summary write and the rename: the next run finishes the rename
+    os.replace(ex, str(ex) + '.partial')
+    TC._run(E, monkeypatch, argv + ['--export_images'])
+    assert ex.is_dir() and not os.path.exists(str(ex) + '.partial')
+    # ... but only if the .partial content matches the hash recorded in the summary
+    os.replace(ex, str(ex) + '.partial')
+    (tmp_path / 'out' / 'ck_ema' / 'toy' / 'seed0_steps1_loops1_nofix_export.partial' / 'a.png').write_bytes(b'x')
+    with pytest.raises(SystemExit, match='no matching .partial'):
+        TC._run(E, monkeypatch, argv + ['--export_images'])
+
+
+def test_lexicon_invalid_drops_e2e_full(tmp_path):
+    d = _run_dir(tmp_path, 'abcnet_samtext_lv1')
+    with open(os.path.join(d, 'run.log'), 'a') as f:
+        f.write('[07/13 02:20:56] adet WARNING: Full lexicon/pair file not found for x at y or z\n')
+    res = O.collect(d, 'abcnet', 'satext_lv1', lexicon=False)
+    assert res['lexicon_invalid'] and 'e2e_full' not in res['protocol'] and 'e2e_full' not in res['modes']
+    assert 'e2e_none' in res['modes']
+    with pytest.raises(ValueError, match='e2e_full'):
+        OA.compare_tair(res, dict(res, images_sha256='other'), mode='e2e_full', n_boot=10)
+
+
+def test_instance_set_and_polygons_validated():
+    ann = T.load_annotations('satext_lv1')
+    # an image with two instances that share the same string
+    stem = next(s for s, inst in ann.items() if len(inst) >= 2 and inst[0]['text'] == inst[1]['text'])
+    rows = [{'stem': stem, 'gt_idx': i, 'gt_text': t['text'], 'polygon': t['polygon']} for i, t in enumerate(ann[stem])]
+    C.validate_instances(rows, 'satext_lv1', [stem], 'polygon', 1e-6)
+    swapped = [dict(rows[0], polygon=rows[1]['polygon']), dict(rows[1], polygon=rows[0]['polygon'])] + rows[2:]
+    with pytest.raises(ValueError, match='px from annotation'):
+        C.validate_instances(swapped, 'satext_lv1', [stem], 'polygon', 1e-6)
+    with pytest.raises(ValueError, match='missing'):
+        C.validate_instances(rows[1:], 'satext_lv1', [stem], 'polygon', 1e-6)
+    with pytest.raises(ValueError, match='duplicate'):
+        C.validate_instances(rows + rows[:1], 'satext_lv1', [stem], 'polygon', 1e-6)
+    with pytest.raises(ValueError, match='GT text'):
+        C.validate_instances([dict(rows[0], gt_text='?')] + rows[1:], 'satext_lv1', [stem], 'polygon', 1e-6)
+
+
+def test_protocol_details_validated(tmp_path):
+    d = _run_dir(tmp_path, 'testr_samtext_lv1')
+    p = os.path.join(d, 'details', 'sa_827563_crop_0.json')
+    j = json.load(open(p))
+    a, b = j['unmatched_gt']  # '3' and '4': swap their polygons
+    a['gt_points'], b['gt_points'] = b['gt_points'], a['gt_points']
+    json.dump(j, open(p, 'w'))
+    with pytest.raises(ValueError, match='px from annotation'):
+        O.collect(d, 'testr', 'satext_lv1', lexicon=False)
+    j['unmatched_gt'] = [b]  # one instance missing
+    b['gt_points'] = a['gt_points']
+    json.dump(j, open(p, 'w'))
+    with pytest.raises(ValueError, match='missing'):
+        O.collect(d, 'testr', 'satext_lv1', lexicon=False)

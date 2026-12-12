@@ -29,7 +29,7 @@ from looped_eval.noise import batch_noise, __doc__ as NOISE_DOC
 from looped_eval.metrics import Metrics, EVERY_SEED, FIRST_SEED_ONLY
 from looped_eval.mech import per_image_records, pixel_records, flat_values, mean_structure
 from looped_eval.text_regions import ANNOTATIONS, instances_for, polygon_mask, token_coverage
-from looped_eval.ocr_tair import TAIR_DATASETS, expected_files
+from looped_eval.ocr_tair import TAIR_DATASETS, expected_files, image_dir_fingerprint
 
 
 def unit_name(seed, n_steps, n_loops, cf, limit=None):
@@ -123,6 +123,13 @@ def unit_done(out_base, name, manifest, accept_legacy=False):
     if diff:
         raise SystemExit(f'{path}: finished unit has a different manifest for {diff}; '
                          f'use another --tag/--out_dir (nothing was skipped or overwritten)')
+    ex = summary.get('export')
+    if ex and not os.path.isdir(ex['dir']):  # died between the summary write and the rename
+        part = ex['dir'] + '.partial'
+        if not (os.path.isdir(part) and image_dir_fingerprint(part, sorted(os.listdir(part))) == ex['sha256']):
+            raise SystemExit(f'{path}: its export {ex["dir"]} is missing and no matching .partial exists')
+        finish_export(ex)
+        print(f'finished interrupted export: {ex["dir"]}')
     return True
 
 
@@ -173,18 +180,25 @@ def start_export(out_base, name):
     return final + '.partial'
 
 
-def finish_export(partial, dataset, stems):
+def check_export(partial, dataset, stems):
     """Checks the exported names against what the TAIR coco json lists (all of them for a full unit,
-    a subset with --limit), then renames the directory into place."""
+    a subset with --limit) and returns the export record stored in the unit summary: final directory,
+    image count and content hash (looped_eval.ocr_tair.image_dir_fingerprint). The OCR runners verify
+    this hash before scoring."""
     have = sorted(os.listdir(partial))
     assert have == sorted(s + '.png' for s in stems), f'{partial}: unexpected export contents'
     if dataset in TAIR_DATASETS:
         expected = expected_files(dataset)
         assert set(have) <= set(expected), f'{partial}: names not in the TAIR coco json'
         assert len(stems) < len(expected) or have == expected, f'{partial}: export incomplete vs coco json'
-    final = partial[:-len('.partial')]
-    os.replace(partial, final)
-    return final
+    return {'dir': partial[:-len('.partial')], 'n_images': len(have), 'sha256': image_dir_fingerprint(partial, have)}
+
+
+def finish_export(export):
+    """Renames <dir>.partial into place: done AFTER the unit summary (with the hash) is written. If the
+    process dies in between, the next run finishes the rename (see unit_done)."""
+    os.replace(export['dir'] + '.partial', export['dir'])
+    return export['dir']
 
 
 def mean(xs):
@@ -319,11 +333,13 @@ def run_config(pipe, metrics, a, tag, dataset, pairs, scale, seed, n_steps, n_lo
                 summary['diagnostics']['pixel'] = mean_structure(pix)
         os.makedirs(out_base, exist_ok=True)
         if export_dir:
-            summary['export_dir'] = finish_export(export_dir[cf], dataset, [p[0] for p in pairs])
+            summary['export'] = check_export(export_dir[cf], dataset, [p[0] for p in pairs])
         atomic_write(os.path.join(out_base, names[cf] + '.jsonl'),
                      ''.join(json.dumps(r, allow_nan=False) + '\n' for r in rows[cf]))
         atomic_write(os.path.join(out_base, names[cf] + '.summary.json'),
                      json.dumps(summary, indent=1, allow_nan=False))
+        if export_dir:
+            finish_export(summary['export'])  # last: a finished export always has its summary and hash
         print(f'DONE {tag}/{dataset}/{names[cf]}: ' +
               ' '.join(f'{m}={v:.4f}' for m, v in summary['metrics'].items()), flush=True)
 
