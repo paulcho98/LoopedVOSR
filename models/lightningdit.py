@@ -364,6 +364,7 @@ class LightningDiT(nn.Module):
         loop_fuse=False,
         loop_state_norm='none',
         loop_feedback='hidden',
+        loop_grad_passes=1,
     ):
         super().__init__()
         self.learn_sigma = learn_sigma
@@ -441,6 +442,11 @@ class LightningDiT(nn.Module):
         assert loop_feedback in ('hidden', 'hq', 'both'), loop_feedback
         assert loop_fuse or loop_feedback == 'hidden', "loop_feedback other than 'hidden' requires loop_fuse=True"
         self.loop_feedback = loop_feedback
+        # How many of the last passes of a call carry gradient: an int >= 1, or 'all'. 1 = only the last.
+        assert loop_grad_passes == 'all' or (isinstance(loop_grad_passes, int) and loop_grad_passes >= 1), \
+            loop_grad_passes
+        assert loop_fuse or loop_grad_passes == 1, "loop_grad_passes other than 1 requires loop_fuse=True"
+        self.loop_grad_passes = loop_grad_passes
         self.loop_fuse = nn.Linear(hidden_size, hidden_size) if loop_fuse and loop_feedback != 'hq' else None
         self.loop_embed = (PatchEmbed(input_size, patch_size, out_channels, hidden_size, bias=True, strict_img_size=False)
                            if loop_fuse and loop_feedback != 'hidden' else None)
@@ -577,8 +583,10 @@ class LightningDiT(nn.Module):
     def _loop_blocks_and_head(self, x0, c0, c, z, feat_rope, n_loops=1, return_passes=False, x_in=None, t_raw=None):
         """Shared by forward / forward_flexible. Runs the block stack n_loops times on the
         anchor tokens x0 (pass k>1 input: x0 + feedback from pass k-1, see _feedback); head on the
-        last pass (and, without gradient, on earlier passes when the feedback or return_passes needs it).
-        Only the last pass carries gradient; an enclosing no_grad is respected."""
+        last pass (and on earlier passes when the feedback or return_passes needs it).
+        The last loop_grad_passes passes carry gradient (default: the last only), and the state fed from one
+        gradient-carrying pass to the next is not detached; earlier passes run without gradient on detached
+        inputs. An enclosing no_grad is respected."""
         n_loops = int(n_loops)
         if n_loops < 1:
             raise ValueError(f"n_loops must be >= 1, got {n_loops}")
@@ -588,17 +596,20 @@ class LightningDiT(nn.Module):
         grad_enabled = torch.is_grad_enabled()
         hidden, outputs = [], []
         h = u_prev = None
+        n_grad = n_loops if self.loop_grad_passes == 'all' else min(self.loop_grad_passes, n_loops)
+        first_grad = n_loops - n_grad
         for k in range(n_loops):
             last = (k == n_loops - 1)
-            # Non-last passes see detached inputs: numerically identical, and they then hit the same
+            carry = k >= first_grad            # this pass carries gradient (when grad is enabled)
+            # No-gradient passes see detached inputs: numerically identical, and they then hit the same
             # torch.compile graphs as other no-grad calls (requires_grad is part of the guards).
-            xa, ca, za = (x0, c0, z) if last else (x0.detach(), c0.detach(), _detach(z))
-            if last and k > 0 and grad_enabled and _autocast_active():
+            xa, ca, za = (x0, c0, z) if carry else (x0.detach(), c0.detach(), _detach(z))
+            if k == first_grad and k > 0 and grad_enabled and _autocast_active():
                 # Autocast caches the low-precision cast of a weight at its first use inside the autocast
                 # context, also under no_grad. Casts made in the earlier (no-grad) passes carry no graph;
-                # reusing them here would cut those weights out of backward. Re-cast for the last pass.
+                # reusing them in the gradient passes would cut those weights out of backward. Re-cast here.
                 torch.clear_autocast_cache()
-            with torch.set_grad_enabled(grad_enabled and last):
+            with torch.set_grad_enabled(grad_enabled and carry):
                 x = xa if h is None else xa + self._feedback(h, u_prev, x_in, t_raw)
                 for block in self.blocks:
                     if use_checkpoint:
@@ -609,12 +620,14 @@ class LightningDiT(nn.Module):
                 if last:
                     x = self.final_layer(x, c)                # (N, T, patch_size ** 2 * out_channels)
                     out = self.unpatchify(x)                  # (N, out_channels, H, W)
+                elif carry and grad_enabled and self.loop_embed is not None:
+                    u_prev = self.unpatchify(self.final_layer(h, c))   # graph kept into the next gradient pass
                 elif self.loop_embed is not None or return_passes:
                     with torch.no_grad():
-                        u_prev = self.unpatchify(self.final_layer(h, c.detach())).detach()
+                        u_prev = self.unpatchify(self.final_layer(h.detach(), c.detach())).detach()
                 if return_passes:
                     hidden.append(h.detach())
-                    outputs.append(out.detach() if last else u_prev)
+                    outputs.append(out.detach() if last else u_prev.detach())
         if return_passes:
             return out, {"hidden": hidden, "outputs": outputs}
         return out

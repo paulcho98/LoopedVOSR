@@ -1293,3 +1293,299 @@ def test_frozen_configs_need_pretrained_override():
     assert yaml.safe_load(open("configs/looped/A_fb_hq_frozen.yml"))["loop_feedback"] == "hq"
     rms = yaml.safe_load(open("configs/looped/A_fb_rms_frozen.yml"))
     assert rms.get("loop_feedback", "hidden") == "hidden" and rms["loop_state_norm"] == "rms"
+
+
+# ---------------- T3: gradient through the last N passes (loop_grad_passes) ----------------
+
+FB_MODES = [("hidden", "none"), ("hidden", "rms"), ("hq", "none"), ("both", "none")]
+
+
+def _looped_n(mode, norm="none", n_grad=1, seed_fb=3):
+    m0, _ = _models()
+    m = LightningDiT(**KW, loop_fuse=True, loop_feedback=mode, loop_state_norm=norm, loop_grad_passes=n_grad)
+    m.load_state_dict(m0.state_dict(), strict=False)
+    if seed_fb is not None:
+        torch.manual_seed(seed_fb)
+        for k, p in m.named_parameters():
+            if k.startswith(("loop_fuse.", "loop_embed.")):
+                nn.init.normal_(p, std=0.05)
+    return m
+
+
+def _unrolled_reference(m, x, t, r, z, n_loops, n_grad):
+    """Hand-written unrolled loop: passes before the last n_grad run without gradient on detached inputs;
+    the last n_grad passes run with gradient and pass hidden state / head output on undetached."""
+    x0 = m.x_embedder(x)
+    c = m.t_embedder(t) + m.r_embedder(r) * (t - r).unsqueeze(-1)
+    c0 = m.t_block(c)
+    zz = m.mlp_ca(m.layer_norm(z[0]))
+    first = n_loops - (n_loops if n_grad == "all" else min(n_grad, n_loops))
+    z_t = x[:, -4:]
+    h = u = None
+    for k in range(n_loops):
+        g = k >= first
+        with torch.set_grad_enabled(g):
+            xa, ca, za = (x0, c0, zz) if g else (x0.detach(), c0.detach(), zz.detach())
+            a = xa
+            if h is not None:
+                if m.loop_fuse is not None:
+                    a = a + m.loop_fuse(m._loop_state(h))
+                if m.loop_embed is not None:
+                    a = a + m.loop_embed(z_t - t.view(-1, 1, 1, 1) * u)
+            for blk in m.blocks:
+                a = blk(a, ca, za, m.feat_rope)
+            h = a
+            if k < n_loops - 1 and m.loop_embed is not None:
+                u = m.unpatchify(m.final_layer(h, c if g else c.detach()))
+                if not g:
+                    u = u.detach()
+    return m.unpatchify(m.final_layer(h, c))
+
+
+def _all_grads(m, out):
+    names = [n for n, _ in m.named_parameters()]
+    return dict(zip(names, torch.autograd.grad(out.float().square().mean(), [m.get_parameter(n) for n in names],
+                                               allow_unused=True)))
+
+
+@pytest.mark.parametrize("mode,norm", FB_MODES)
+@pytest.mark.parametrize("n_grad", [2, "all"])
+@pytest.mark.parametrize("n_loops", [2, 3, 4])
+def test_grad_passes_match_unrolled_reference(mode, norm, n_grad, n_loops):
+    m = _looped_n(mode, norm, n_grad)
+    x, t, r, z = _inputs_t()
+    out = m(x, t, r, z, n_loops=n_loops)
+    ref = _unrolled_reference(m, x, t, r, z, n_loops, n_grad)
+    torch.testing.assert_close(out, ref, rtol=0, atol=1e-6)
+    g, gr = _all_grads(m, out), _all_grads(m, ref)
+    for n in g:
+        assert (g[n] is None) == (gr[n] is None), n
+        if g[n] is not None:
+            torch.testing.assert_close(g[n], gr[n], rtol=1e-5, atol=1e-7, msg=n)
+    # more than one pass really carries gradient: differs from the last-pass-only gradient
+    if n_loops >= 2:
+        g1 = _all_grads(m, _unrolled_reference(m, x, t, r, z, n_loops, 1))
+        fb = [n for n in g if n.startswith(("loop_fuse.", "loop_embed.")) and n.endswith("weight")]
+        assert any(not torch.allclose(g[n], g1[n]) for n in fb + ["blocks.1.mlp.w12.weight"])
+
+
+@pytest.mark.parametrize("mode,norm", FB_MODES)
+@pytest.mark.parametrize("n_loops", [1, 2, 3, 4])
+def test_grad_passes_one_is_bit_identical_to_default(mode, norm, n_loops):
+    m_def = _looped_n(mode, norm)                                    # ctor default
+    m1 = _looped_n(mode, norm, 1)
+    m1.load_state_dict(m_def.state_dict())
+    x, t, r, z = _inputs_t()
+    for amp in (False, True):
+        ctx = _bf16() if amp else torch.autocast("cpu", enabled=False)
+        with ctx:
+            o_def, o1 = m_def(x, t, r, z, n_loops=n_loops), m1(x, t, r, z, n_loops=n_loops)
+        assert torch.equal(o_def, o1)
+        gd, g1 = _all_grads(m_def, o_def), _all_grads(m1, o1)
+        for n in gd:
+            assert (gd[n] is None) == (g1[n] is None) and (gd[n] is None or torch.equal(gd[n], g1[n])), n
+
+
+@pytest.mark.parametrize("mode,norm", FB_MODES)
+@pytest.mark.parametrize("n_grad", [2, "all"])
+@pytest.mark.parametrize("n_loops", [2, 3, 4])
+def test_grad_passes_bf16_match_uncached_autocast(mode, norm, n_grad, n_loops):
+    """Under bf16 autocast the gradients match those computed with the autocast cache disabled (every use
+    casts afresh, so no graph-less cast can be reused), are finite and non-zero, and point like fp32.
+    Not bit-equal: with the cache, passes share one bf16 weight cast, so their gradient contributions are
+    summed in bf16 before the fp32 cast; a lost pass would be an O(1) relative error, not O(1e-3)."""
+    m = _looped_n(mode, norm, n_grad)
+    x, t, r, z = _inputs_t()
+    with _bf16():
+        out = m(x, t, r, z, n_loops=n_loops)
+    g = _all_grads(m, out)
+    with torch.autocast("cpu", dtype=torch.bfloat16, cache_enabled=False):
+        out_nc = m(x, t, r, z, n_loops=n_loops)
+    gnc = _all_grads(m, out_nc)
+    assert torch.equal(out, out_nc)
+    for n in g:
+        assert (g[n] is None) == (gnc[n] is None), n
+        if g[n] is not None and gnc[n].norm() > 0:
+            rel = float((g[n] - gnc[n]).norm() / gnc[n].norm())
+            assert rel < 0.02, (n, rel)
+    check = PREFIX + CORE + [n for n in g if n.startswith(("loop_fuse.", "loop_embed."))]
+    assert not _missing({n: g[n] for n in check})
+    g32 = _all_grads(m, m(x, t, r, z, n_loops=n_loops))
+    for n in CORE + [n for n in g if n.startswith(("loop_fuse.", "loop_embed.")) and n.endswith("weight")]:
+        assert _cos(g[n], g32[n]) > 0.98, (n, _cos(g[n], g32[n]))
+
+
+@pytest.mark.parametrize("mode", ["hidden", "hq", "both"])
+@pytest.mark.parametrize("n_grad", [2, "all"])
+def test_grad_passes_zero_init_equivalence(mode, n_grad):
+    m0, _ = _models()
+    m = _looped_n(mode, n_grad=n_grad, seed_fb=None)
+    x, t, r, z = _inputs_t()
+    with torch.no_grad():
+        ref, ref_f = m0(x, t, r, z), m0.forward_flexible(x, t, r, z)
+        for n in (1, 2, 3, 4):
+            assert torch.equal(m(x, t, r, z, n_loops=n), ref)
+            assert torch.equal(m.forward_flexible(x, t, r, z, n_loops=n), ref_f)
+    out = m(x, t, r, z, n_loops=3)                     # with grad: same value too
+    assert torch.equal(out.detach(), ref)
+
+
+@pytest.mark.parametrize("n_grad,expect", [(1, [False, False, True]), (2, [False, True, True]),
+                                           ("all", [True, True, True]), (5, [True, True, True])])
+def test_grad_passes_grad_mode_per_pass_and_no_grad(n_grad, expect):
+    m = _looped_n("both", n_grad=n_grad)
+    seen = _record_block_grad_mode(m)
+    x, t, r, z = _inputs_t()
+    m(x, t, r, z, n_loops=3)
+    assert seen == expect
+    seen.clear()
+    with torch.no_grad():
+        out = m(x, t, r, z, n_loops=3)
+    assert seen == [False] * 3 and not out.requires_grad
+    _, passes = m(x, t, r, z, n_loops=3, return_passes=True)
+    assert all(not v.requires_grad for v in passes["hidden"] + passes["outputs"])
+
+
+def test_grad_passes_ctor_validation():
+    for bad in (0, -1, "some", 2.0):
+        with pytest.raises(AssertionError):
+            LightningDiT(**KW, loop_fuse=True, loop_grad_passes=bad)
+    with pytest.raises(AssertionError):
+        LightningDiT(**KW, loop_grad_passes=2)          # not looped
+    assert LightningDiT(**KW, loop_fuse=True, loop_grad_passes="all").loop_grad_passes == "all"
+
+
+def _set_c_isolated_missing_n(mode, norm, n_loops, n_grad):
+    m = _looped_n(mode, norm, n_grad, seed_fb=None)
+    names = PREFIX + CORE + [n for n, _ in m.named_parameters() if n.startswith(("loop_fuse.", "loop_embed."))]
+    terms = _set_c_terms(m, n_loops)
+    bad = {}
+    for term in ("A", "u", "v"):
+        nm = [n for n in names if not (term == "v" and n.startswith("r_embedder"))]
+        miss = _missing(_grads(terms[term], m, nm))
+        if miss:
+            bad[term] = miss
+    return bad
+
+
+@pytest.mark.parametrize("mode,norm", FB_MODES)
+@pytest.mark.parametrize("n_loops", [2, 3, 4])
+def test_grad_passes_two_set_c_each_term_trains_every_module(mode, norm, n_loops):
+    bad = _set_c_isolated_missing_n(mode, norm, n_loops, 2)
+    assert not bad, bad
+
+
+@pytest.mark.parametrize("mode,norm", FB_MODES)
+@pytest.mark.parametrize("n_loops", [1, 2, 3, 4])
+@pytest.mark.parametrize("pre", [1, 3])
+def test_grad_passes_two_call_is_self_contained(mode, norm, n_loops, pre):
+    m = _looped_n(mode, norm, 2)
+    x, t, r, z = _inputs_t()
+    x2, t2, r2, z2 = _inputs_t(seed=9)
+    names = [n for n, _ in m.named_parameters()]
+
+    def run(pre_n):
+        with _bf16():
+            if pre_n is not None:
+                with torch.no_grad():
+                    m(x2, t2, r2, z2, n_loops=pre_n)
+            out = m(x, t, r, z, n_loops=n_loops)
+        return _grads(out.float().square().mean(), m, names)
+    alone, after = run(None), run(pre)
+    for n in names:
+        assert (alone[n] is None) == (after[n] is None), n
+        if alone[n] is not None:
+            assert torch.equal(alone[n], after[n]), n
+
+
+@pytest.mark.parametrize("loss_set", ["A", "B", "C"])
+@pytest.mark.parametrize("n_grad", [2, "all"])
+def test_grad_passes_loss_sets_run(loss_set, n_grad):
+    m = _looped_n("both", n_grad=n_grad)
+    tea = LightningDiT(**{**KW, "auxiliary_time_cond": False}).requires_grad_(False)
+    vosr = _vosr()
+    dec, lpips_fn = _decoder_and_lpips()
+    lq, hq, z = torch.randn(2, 4, 8, 8), torch.randn(2, 4, 8, 8), [torch.randn(2, 16, 32)]
+    gt = torch.rand(2, 3, 16, 16) * 2 - 1
+    with _bf16():
+        if loss_set == "A":
+            loss, _ = vosr.loss_recon_onestep(m, lq, z, gt, lambda zl: dec(zl / 0.18215), lpips_fn, n_loops=4)
+        elif loss_set == "B":
+            loss, _ = vosr.loss_fm_distill_rcgm_improved(m, lq, hq, z, model_tea=tea, n_loops=4)
+        else:
+            loss, _, _ = vosr.loss_set_c(m, lq, hq, z, tea, gt, lambda zl: dec(zl / 0.18215), lpips_fn, n_loops=4)
+    loss.float().backward()
+    assert torch.isfinite(loss)
+    for n in ["loop_fuse.weight", "loop_fuse.bias", "loop_embed.proj.weight", "loop_embed.proj.bias"] + PREFIX[:1] + CORE:
+        assert grad_ok(m.get_parameter(n).grad), n
+
+
+@pytest.mark.parametrize("mode,norm", FB_MODES)
+@pytest.mark.parametrize("n_loops", [3, 4])
+def test_grad_passes_bf16_extra_pass_contribution_kept(mode, norm, n_loops):
+    """The extra gradient that N = 2 adds over N = 1 (the earlier gradient-carrying pass) survives bf16
+    autocast: it matches the cache-disabled computation (relative error ~0.005-0.2 from bf16 summation).
+    If the cache clear sat before the last pass instead of the first gradient pass, this part would be
+    lost entirely (relative error 1.0)."""
+    deltas = {}
+    for cache in (True, False):
+        gs = {}
+        for ng in (2, 1):
+            m = _looped_n(mode, norm, ng)
+            x, t, r, z = _inputs_t()
+            with torch.autocast("cpu", dtype=torch.bfloat16, cache_enabled=cache):
+                o = m(x, t, r, z, n_loops=n_loops)
+            gs[ng] = _all_grads(m, o)
+        deltas[cache] = {n: gs[2][n] - gs[1][n] for n in ["blocks.0.attn.qkv.weight", "blocks.1.mlp.w12.weight",
+                                                          "final_layer.linear.weight"]}
+    for n, du in deltas[False].items():
+        dc = deltas[True][n]
+        if du.norm() == 0:
+            assert dc.norm() == 0, n
+            continue
+        rel = float((dc - du).norm() / du.norm())
+        assert rel < 0.5, (n, rel)
+
+
+_COMPILED_SET_C_N2_PROBE = r'''
+import sys, torch
+sys.path[:0] = ["tests", "."]
+import test_looped as T
+torch.cuda.get_rng_state = lambda *a, **k: None
+torch.cuda.set_rng_state = lambda *a, **k: None
+bad = {}
+for mode, norm in T.FB_MODES:
+    for n_loops in (2, 3, 4):
+        b = T._set_c_isolated_missing_n(mode, norm, n_loops, 2)
+        if b:
+            bad[(mode, norm, n_loops)] = b
+print("BAD", bad)
+sys.exit(1 if bad else 0)
+'''
+
+
+def test_grad_passes_two_set_c_with_torch_compile_cpu(tmp_path):
+    import os
+    import shutil
+    import subprocess
+    import sys
+    if shutil.which("g++") is None:
+        pytest.skip("no C++ compiler for the inductor CPU backend")
+    env = {k: v for k, v in os.environ.items() if k != "TORCHDYNAMO_DISABLE"}
+    env.setdefault("TORCHINDUCTOR_CACHE_DIR", str(tmp_path / "inductor"))
+    p = subprocess.run([sys.executable, "-c", _COMPILED_SET_C_N2_PROBE], env=env, capture_output=True, text=True,
+                       timeout=2400)
+    assert p.returncode == 0, p.stdout[-3000:] + p.stderr[-3000:]
+
+
+def test_bp2_config():
+    import yaml
+    T = _train_mod()
+    cfg = yaml.safe_load(open("configs/looped/A_loop_rms_bp2.yml"))
+    base = yaml.safe_load(open("configs/looped/A_loop_rms.yml"))
+    assert cfg["loop_grad_passes"] == 2 and cfg["loop_state_norm"] == "rms" and cfg["loop"] is True
+    assert cfg["train_batch_size"] * cfg["gradient_accumulation_steps"] == 32
+    assert cfg["train_batch_size"] * 2 == base["train_batch_size"]
+    assert T.LOOPED_DEFAULTS["loop_grad_passes"] == 1
+    for k in set(base) - {"train_batch_size", "gradient_accumulation_steps", "output_dir"}:
+        assert cfg[k] == base[k], k

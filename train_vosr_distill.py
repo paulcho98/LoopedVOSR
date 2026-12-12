@@ -345,7 +345,7 @@ def load_dataset_config(path):
 LOOPED_DEFAULTS = dict(loss_set='B', loop=False, loop_max_depth=4, lambda_recon=0.5,
                        inloop_eval=True, step_log=None, save_full_state=True,
                        loop_state_norm='none', loop_fuse_lr_mult=1.0, strict_init=False, loop_feedback='hidden',
-                       train_feedback_only=False, loop_min_depth=1)
+                       train_feedback_only=False, loop_min_depth=1, loop_grad_passes=1)
 PRETRAINED_PLACEHOLDER = '__SET_AT_LAUNCH__'  # configs whose pretrained_ckpt must come from --set
 
 ROPE_BUFFERS = {'feat_rope.freqs_cos', 'feat_rope.freqs_sin'}  # skipped by the loader on purpose
@@ -616,6 +616,7 @@ def main(config_path, overrides=()):
         loop_fuse=args.loop,
         loop_state_norm=args.loop_state_norm,
         loop_feedback=args.loop_feedback,
+        loop_grad_passes=args.loop_grad_passes,
     )
     if args.train_feedback_only:  # before the optimizer and the EMA copy are built
         freeze_all_but_feedback(model)
