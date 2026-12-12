@@ -448,3 +448,40 @@ Accepted after discussion with the user. Nothing here changes the decision rule 
 - The 3× learning-rate arm drops below the two experiments above.
 
 **GPU order:** checks; fresh control with normalised loop; output feedback with plain loop; frozen control plus feedback (hidden and output variants); two-pass gradient; then sets B and C as the results direct.
+
+### 11.17 Additions after the design review: what was built and reviewed (2026-12-12)
+
+All built on CPU; nothing here has run on a GPU or on a real checkpoint. Each piece is its own commit and was reviewed by Codex against that commit. Prompts and outputs: `project/reviews/gate2_{frozen,diag,bptt,ocr,region,ocrregion}_r*`.
+
+| Piece | Commits | Review outcome |
+|---|---|---|
+| Test hardening; feedback-only training on a frozen backbone (`train_feedback_only`, `loop_min_depth`) | `423bdd1` | Pass, round 1, no findings |
+| Per-pass correction diagnostics, measured feedback magnitude, paired-gain analysis (`looped_eval/mech.py`, `analyze.py`) | `430994f`, `4a68425`, `f3dab74` | Pass, round 3 |
+| Gradient through the last N passes (`loop_grad_passes`) | `1f8aea1`, `234ad87` | Pass, round 2 (three minor findings) |
+| OCR: TAIR spotting runner, image export, parsing, analysis | `47611d5`, `6d6e49b`, `1624b24`, `eb938b3` | Pass, round 4 |
+| OCR: recognition inside ground-truth regions with ABCNet v2 | `e234947`, `1624b24`, `eb938b3` | Pass, round 4 (combined with the above) |
+
+Findings worth remembering:
+
+- **Checkpoint identity.** Same-checkpoint comparisons require equal weight hashes on both sides; overrides only admit results that carry no hash, and region comparisons admit none.
+- **Source images.** Real-Text's 847 crops come from 235 photographs (up to 27 crops each); SA-Text test's 1,000 crops from 986. The bootstrap resamples source images, with the three SA-Text levels pooled by source.
+- **Correction diagnostics are one-step only.** With more sampling steps, `z_t − t·u` is an extrapolation at the early steps, not a clean-latent estimate.
+- **Character error rate** is total edits over total reference characters. The per-instance mean is reported separately.
+- **Completeness.** Both OCR paths validate against the dataset's full image list; limited runs record their image set.
+- **ABCNet v2 on CPU is not the protocol.** Its CPU BezierAlign omits the half-pixel shift the CUDA path applies. CPU region reads are smoke tests only and marked not reportable.
+
+OCR protocol (secondary analysis, never part of the decision rule):
+
+- **Spotting:** the user's TAIR setup, TESTR and ABCNet v2, on SA-Text lv1–3 and Real-Text; headline is end-to-end F without lexicon, with detection F. Lexicon scores are optional and omitted when the lexicon is missing or empty.
+- **TAIR installation:** lives at `/mnt/nvme1n1/hyunbin/TAIR_eval`, but its code and environments point at `/mnt/dataset1/hyunbin/TAIR_eval`, which no longer exists. Our launcher translates those paths inside its own process and never writes into the installation. A symlink would repair it for other users (open question to the user).
+- **TESTR on Real-Text:** its ground truth has 932 samples, 85 not among the 847 images; their 160 instances count as missed. Report both the protocol's score and the one restricted to the 847 images (on an existing result: F 0.5263 against 0.5509).
+- **Region recognition:** ABCNet v2's recogniser on ground-truth regions (SA-Text and Real-Text), for per-instance right/wrong transitions between pass counts, stratified by text height in the LQ image, length, character class, level, vertical and poor-fit flags.
+- **Agreement gate, fixed in advance:** on the first GPU session, on a full SA-Text level and on Real-Text, against an ABCNet v2 spotting run on the same exported images. The integration fails if case-insensitive exact agreement on matched instances is below 0.80, or if the region reader is right on fewer than 0.90 of the instances the protocol read correctly. No region number is used before it passes.
+
+Additions to the runbook in 11.14:
+
+- GPU checks now also cover the un-looped control (`tests/gpu_feedback_grad_check.py`).
+- After the fresh control finishes: `A_fb_rms_frozen` and `A_fb_hq_frozen` with `--set pretrained_ckpt=<control>/checkpoints/checkpoint-00005000/clean_weights/ema_model.safetensors`; evaluate with `--assert_same_backbone` against that control.
+- `A_loop_rms_bp2` (two gradient-carrying passes, 2 images per card): measure memory on its first steps.
+- Tracking at each 1000-step checkpoint adds `--diagnostics` (one-step) and `--n_loops 1 2 4 8 16` on the 300-image subset; `python -m looped_eval.analyze` for the paired gains.
+- At step 5000: `--export_images` (seed 0) for 1, 2, 4, 8 passes, then the spotting runner for both spotters and the region recogniser, then `python -m looped_eval.ocr_analyze`.
