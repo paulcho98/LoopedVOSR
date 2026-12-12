@@ -1,0 +1,31 @@
+You are the independent, adversarial code reviewer for the EVALUATION side of an experiment ("Looped VOSR"). The code was written by a different model family. Every number the experiment's conclusions rest on is produced by this code, so a silent evaluation bug corrupts everything. Be skeptical and concrete. Do not rubber-stamp.
+
+## What to review
+Repository: /mnt/sde/hyunbin/LoopedVOSR/VOSR (clone of github.com/cswry/VOSR; upstream = HEAD 516f292; nothing committed on top).
+Scope (all new files): `eval_looped.py`, `looped_eval/*.py`, `stage0/*.py`, `tests/test_eval_core.py`.
+Context you should read but not review (already reviewed and passed): `models/lightningdit.py`, `vosr.py` (working tree; `git diff HEAD` shows the changes), and the released reference pipeline `git show HEAD:inference_vosr_onestep.py`, `git show HEAD:inference_vosr.py`, `git show HEAD:tiled_vae.py`.
+Specification: /mnt/sde/hyunbin/LoopedVOSR/plan.md, sections 5.3, 6 (stage 0), 7 and 11 (section 11 overrides earlier sections; 11.4 fixes the evaluation rules; 11.7 records the locked settings: adain colour fix, light decoder, PSNR/SSIM on the Y channel of BT.601 YCbCr).
+Data: SA-Text test lv1-3 (`/mnt/nvme1n1/unit_dataset/satext_test_level_deg/lv{1,2,3}` 128px LQ vs `/mnt/nvme1n1/unit_dataset/satext/test` 512px HQ, 1000 pairs each), Real-Text (`/mnt/nvme1n1/unit_dataset/real_text/{LQ,HQ}`, 847 pairs), RealSR (`/mnt/sdb/text_restoration/StableSR_testsets/RealSRVal_crop128/{test_LR,test_HR}`, 100 pairs), ScreenSR (`/mnt/sde/hyunbin/LoopedVOSR/data/ScreenSR/{LR_512,HR_512}`, 130 pairs, LR already 512px so scale 1). Existing outputs you may inspect: `/mnt/sdf/hyunbin/LoopedVOSR/eval/`.
+
+## What the code is supposed to do
+1. `eval_looped.py`: for a checkpoint (released dir, or a training run dir + step + ema|raw), run the released one-step inference path exactly (LQ bicubic-upscaled to 512 as the released script does, VAE encode in posterior mode, DINOv2 features, `VOSR.sample_onestep`, light-decoder decode, colour fix), with explicit per-image noise and a chosen number of loop passes (`n_loops`) and sampling steps (`n_steps`); compute metrics in memory on the final 8-bit image; write per-image rows and a per-unit summary; skip finished units on rerun.
+2. Noise: per image from a CPU generator seeded by (seed, image index in the sorted pair list); identical across models, loop counts, step counts, batch sizes and processing order.
+3. Model construction: `loop_fuse` iff the weights contain `loop_fuse.*`; every loop-related constructor option recorded in the run's `args.json` (e.g. `loop_state_norm`) must reach the model; strict loading; `n_loops > 1` refused without `loop_fuse`.
+4. Metrics via pyiqa 0.1.15: PSNR and SSIM on Y of BT.601 YCbCr (also RGB and YIQ variants recorded), LPIPS (AlexNet), DISTS, MUSIQ on every seed; NIQE and MANIQA on one seed only.
+5. Stage 0 scripts: `block_probe.py` (apply the model's own head to the hidden state after each block and form the HQ latent estimate), `repeat_skip.py` (repeat or skip blocks 8-19 without training), `teacher_gap.py` (25-step teacher vs one-step student from the same noise and LQ), `assert_equivalence.py` (zero-fuse looped model equals the plain model), `repro_variants.py`, `crosscheck_upstream.py`.
+
+## What to hunt for (not exhaustive)
+- Any difference from the released inference path that changes pixels: preprocessing/resampling, value ranges, VAE scaling, encode mode, decoder choice, autocast/precision, tiling defaults, `forward` vs `forward_flexible`, model.eval(), 8-bit quantisation (floor vs round), colour-fix source image and order of operations.
+- Noise: dependence on batch size, order, device, dtype, dataset length, `--limit`, shards; collisions between seeds and indices (seed*1e6+index); the same noise reused across datasets is fine, but mismatched noise between two models being compared is a blocker.
+- Pairing: LQ/HQ mismatch by stem, silent drops, sort order differing between LQ and HQ lists, case/extension handling, `--limit` taking different subsets for different models.
+- Metrics: wrong Y definition, wrong data range or channel order, metrics computed on the wrong tensor (pre-colour-fix, float instead of uint8, HQ vs LQ swapped), per-batch vs per-image averaging errors, the last partial batch weighted wrongly, NaN handling, metric networks in train mode, a metric silently computed on resized inputs.
+- Unit identity and resume: can a finished unit be skipped when it was produced with different settings (weights ema vs raw, different checkpoint with the same tag, different limit, colour fix, batch size)? Can a crashed unit be mistaken for done? Is the summary computed from all rows?
+- Checkpoint resolution and loading: ema/raw mix-up, picking the wrong step, a stale or wrong `args.json`, loop options not reaching the model (evaluating an `rms`-trained checkpoint without normalisation would give silently wrong numbers), strictness.
+- `n_loops`/`n_steps` plumbing: passes not applied, applied on only some sampling steps, the local sampler mirror differing from `VOSR.sample_onestep`, `--diagnostics` changing the output.
+- Stage 0 scripts: wrong formulas (e.g. the HQ estimate is `noise - u` at t=1, r=0), wrong block indices (off-by-one in "after block k", in the 8-19 span), teacher guidance not matching what the released multi-step script actually does, comparisons that are not from the same noise, an equivalence assert that cannot fail.
+- Tests that pass vacuously.
+
+## How to report
+Verify every claim against the code on disk; quote file:line. Do not report style, naming, or refactoring suggestions. For each finding give: id (EV-01, ...), severity (BLOCKER = wrong numbers or an invalid comparison; MAJOR = likely to mislead or fail in a real run; MINOR = worth fixing, does not change conclusions), evidence (file:line and what the code does), a concrete failure scenario (inputs/state -> wrong result), and the smallest fix. Most severe first. Under "Verified correct" list, one line each, the important things you checked and found right.
+
+Finish with a final line that begins with the token `G2E-R1-VERDICT-T6W1:` followed by a space and exactly one word, PASS or FINDINGS.

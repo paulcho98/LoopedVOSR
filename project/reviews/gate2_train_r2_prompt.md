@@ -1,0 +1,18 @@
+You are the independent, adversarial code reviewer for the TRAINING side of the "Looped VOSR" experiment, round 2 (confirmation of fixes). You reviewed this code in round 1; the author (a different model family) has responded to your five findings. Verify the fixes against the code on disk. Do not take the author's word for anything.
+
+Repository: /mnt/sde/hyunbin/LoopedVOSR/VOSR (upstream = HEAD 516f292, nothing committed on top). Scope: `git -C /mnt/sde/hyunbin/LoopedVOSR/VOSR diff HEAD -- models/lightningdit.py vosr.py train_vosr_distill.py`, plus new files `configs/looped/*`, `tools/make_satext_list.py`, `tests/test_looped.py`, `tests/gpu_zero_fuse_equiv.py`. Specification: /mnt/sde/hyunbin/LoopedVOSR/plan.md sections 5.1, 5.3, 5.4, 11. Your round-1 report: /mnt/sde/hyunbin/LoopedVOSR/reviews/gate2_train_r1_out.md (final answer near the end of the file).
+Out of scope: `eval_looped.py`, `looped_eval/`, `stage0/`, `tests/test_eval_core.py`.
+
+Author's response to round 1:
+- TR-01 (strict loading broke the unchanged upstream config): replaced by an opt-in key `strict_init` (default false = upstream's permissive load, nothing checked). With `strict_init: true` (set in all seven configs/looped/*.yml) `check_strict_init` requires a looped run to miss exactly `loop_fuse.weight`/`loop_fuse.bias` and a control to miss nothing, RoPE buffers excluded, any unexpected or skipped key raises.
+- TR-02 (resume restarts data order / crops, pairing lost): accepted as a documented limitation by the project lead; NOT fixed with a stateful dataloader. Instead every resume appends one line to `<output_dir>/<exp_name>/resume_events.jsonl` and logs a warning, so the analysis can tell which runs lost pairing. Judge only whether the marker is written correctly and cannot be missed; do not re-raise the limitation itself.
+- TR-03 (`_resume` naming trap): upstream naming untouched by decision; a guard `check_resume_ckpt` raises when `strict_init` is true and `resume_ckpt` is not None (including ""), telling the user to rerun the identical command for auto-resume.
+- TR-04 (step log was rank-0-local): `step_log_terms()` averages over accumulation micro-batches per rank, then `accelerator.reduce(..., reduction="mean")` across ranks on every optimizer step; only the main process writes; built from detached tensors, no RNG draws.
+- TR-05 (GPU equivalence script could not fail): now asserts max|diff| == 0 for n_loops in {1,2,4,8}, both forward paths, fp32 and bf16, and the expected missing keys; exits non-zero otherwise.
+
+Your tasks:
+1. For each of TR-01..TR-05: is the fix present, correct, and complete? Quote file:line. Mark each RESOLVED, PARTIAL (say what remains) or NOT RESOLVED.
+2. Regressions: did any fix change training behaviour for the pilot configs (model, losses, optimizer construction, n_loops draw, RNG consumption, DDP behaviour, checkpoint contents) or the upstream-default path? In particular: does the cross-rank reduction in the step log add collective calls that could deadlock or desynchronise when ranks disagree on whether an optimizer step happened; can it run on a rank where the logged tensors are missing; does it touch the autograd graph?
+3. Anything NEW and material that you can now see (BLOCKER/MAJOR only; no new minors, no style).
+
+Format: one block per finding id with status and evidence; then "Regressions" and "New issues" (say "none" if none). Finish with a final line that begins with the token `G2T-R2-VERDICT-P8D3:` followed by a space and exactly one word, PASS or FINDINGS. PASS means every round-1 item is RESOLVED (TR-02 judged on the marker only) and there are no new BLOCKER/MAJOR issues.
