@@ -8,9 +8,9 @@ export LOOPEDVOSR_JOB=1   # marks this job and its children as ours (project/scr
 require_watcher
 [ $# -eq 4 ] || { echo "usage: $0 g g g g"; exit 2; }
 D=$LOGS/gpu_checks_$(TZ=Asia/Seoul date +%m%d_%H%M); mkdir -p "$D"
-run() {  # run <name> <gpu> <command...>
+run() {  # run <name> <gpu> <command...>; each check in its own session, so yielding one card kills only it
   local name=$1 gpu=$2; shift 2
-  ( CUDA_VISIBLE_DEVICES=$gpu "$@" > "$D/$name.log" 2>&1; echo "$name exit=$?" >> "$D/status.txt" ) &
+  ( CUDA_VISIBLE_DEVICES=$gpu setsid -w "$@" > "$D/$name.log" 2>&1; echo "$name exit=$?" >> "$D/status.txt" ) &
 }
 run grad_check "$1" $PY/python tests/gpu_feedback_grad_check.py
 run zero_fuse  "$2" $PY/python tests/gpu_zero_fuse_equiv.py
