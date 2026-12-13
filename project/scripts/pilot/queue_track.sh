@@ -25,7 +25,7 @@ launch() {  # launch <gpu> <run> <step> <w> <kind>
 pick_card() {
   local g
   while true; do
-    for g in 6 7 2 3 4 5; do
+    for g in ${TRACK_CARDS:-2 3 4 5}; do   # user cap from 2026-12-14 08:45: never 6 or 7
       if [ -n "${busy[$g]:-}" ]; then kill -0 "${busy[$g]}" 2>/dev/null && continue; unset "busy[$g]"; fi
       card_free "$g" && { echo "$g"; return; }
     done

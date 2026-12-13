@@ -7,7 +7,7 @@
 set -u
 HERE=$(dirname "$(readlink -f "$0")")
 . "$HERE/env.sh"
-CANDIDATES="2 3 4 5 6 7"
+CANDIDATES=${CANDIDATES:-"2 3 4 5"}   # user cap from 2026-12-14 08:45: 4 GPUs in total, never 6 or 7
 CTRL_W=$(run_dir A_c1_pilot)/checkpoints/checkpoint-00005000/clean_weights/ema_model.safetensors
 QUEUE=(
   "A_loop_rms A_loop_rms"
@@ -38,7 +38,12 @@ finish() {  # wait for run $1 to reach its step-5000 checkpoint; returns wait_ru
 say "waiting for A_c1_pilot"
 finish A_c1_pilot; rc=$?
 [ $rc -eq 0 ] || { say "QUEUE_STOP: A_c1_pilot did not finish cleanly (wait_runs exit $rc); the frozen runs need a decision"; exit 1; }
-port=29630
+if [ -n "${WAIT_FIRST:-}" ]; then   # a run launched by an earlier queue instance that is still training
+  say "waiting for $WAIT_FIRST (started by the previous queue)"
+  finish "$WAIT_FIRST"; rc=$?
+  case $rc in 0) say "DONE $WAIT_FIRST" ;; 4) say "YIELDED $WAIT_FIRST (not restaged); moving on" ;; *) say "QUEUE_STOP: $WAIT_FIRST wait_runs exit $rc"; exit 1 ;; esac
+fi
+port=${PORT_BASE:-29630}
 for item in "${QUEUE[@]}"; do
   read -r cfg run extra <<< "$item"
   [ -d "$RUNS/$run" ] && { say "skip $run: output folder exists (never restage)"; continue; }
