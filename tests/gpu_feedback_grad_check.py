@@ -121,7 +121,9 @@ def check(m, label, n_loops_list, extra_names):
                 print(f'{label} set {loss_set} n_loops={n_loops} term {term}: '
                       f'{"OK" if not miss else "MISSING/NON-FINITE " + str(miss)}', flush=True)
                 out += [(label, loss_set, n_loops, term, n) for n in miss]
-            del terms
+                del gs
+            del terms, val  # `val` would otherwise keep this case's graph alive during the next case (OOM)
+            torch.cuda.empty_cache()
     return out
 
 
