@@ -4,7 +4,16 @@ Read this first. Then `project/plan.md` section 11 (11.11 onward for results, 11
 
 ---
 
-## State at Sat 2026-12-12 18:25 KST
+## State at Sun 2026-12-13 22:45 KST
+
+**Set A pilot is running.** Lipforcing gave its all-clear at 02:50 KST; this session did not act on it until the user came back at 22:30 KST (about 20 hours of idle cards lost). GPUs 0 and 1 hold another project's model servers (COOK-E, `/mnt/nvme1n1/jinlovespho/COOK-E`); not ours, do not touch. We use GPUs 2–7, so **only one 4-card run fits at a time** (user: four cards per run).
+
+- **GPU checks: all pass** (2026-12-13 22:30–22:40). Zero-feedback equivalence (every mode), `assert_equivalence --loop_feedback hq` and `both` (bit-exact), and `gpu_feedback_grad_check.py` (78/78 cases, CUDA, compile on; the script first ran out of memory because a loop variable kept the previous case's graph alive; fixed in the test, commit after `b379e7b`).
+- **Smoke runs, one card, 20 steps, `TORCH_LOGS=recompiles`:** no recompile-limit hit (recompiles only in the first 30 s). `A_loop_hq` 4 per card: 7.0–8.7 s per step, peak 40.0 GB. `A_loop_rms_bp2` 2 per card: 7.3–10.7 s, peak 30.8 GB.
+- **Running:** `A_c1_pilot` on GPUs 2–5 since 22:30 KST, about 2.0 s per step, so step 5000 about 01:20 KST Monday. `yield_watch.sh` running. `prune_ckpts.sh watch` running.
+- **Queues (`project/scripts/pilot/queue_train.sh`, `queue_track.sh`, outputs in `/mnt/sdf/hyunbin/LoopedVOSR/logs/queue_{train,track}.out`):** after the control, each of `A_loop_rms`, `A_loop_hq`, `A_loop`, `A_fb_rms_frozen`, `A_fb_hq_frozen` (from the control's step-5000 EMA), `A_loop_rms_bp2` starts on the first 4 free cards among 2–7 when the previous one ends; a yielded run is not restaged. Tracking evaluations (raw and EMA, every 1000 steps) run on the free cards as checkpoints appear. About 3 hours per run, so set A ends about Mon 2026-12-14 19:00 KST if nothing is preempted. `A_loop_rms_lr3` is not queued. To stop a queue: kill its PID (`pgrep -af queue_`).
+
+## Earlier: state at Sat 2026-12-12 18:25 KST
 
 **Nothing of ours is running on any GPU, and nothing may start until the `lipforcing` session sends its all-clear.** Its reply of Sat 2026-12-12 17:15 KST to the new session: run at iteration 412 of 600, healthy; ends about Sun 2026-12-13 01:30–02:00 KST; its evaluation then uses GPUs 0–5 for about 30 minutes; all-clear around **02:30–03:00 KST Sunday**. Until then all 8 GPUs stay with it. The current session kept the name `looped_sr`, so the all-clear reaches it; a session with another name must message lipforcing. Lipforcing agreed to the plan (one card for checks, then all eight) and knows of no further GPU job of its own after its evaluation. The code is complete, reviewed and pushed. No valid result about looping exists yet.
 
