@@ -527,3 +527,38 @@ Nothing ran on a GPU. Lipforcing still holds all eight cards; its all-clear is e
 - Round 2 on `3590b46`: seven closed; INF-02 had one remaining race (the other process exiting between two reads in the re-check). Fixed in `b379e7b` with the reviewer's one-line fix; tests rerun; no third round (cap of two for infrastructure).
 - Noted, not fixed: if an evaluation worker is between two jobs at the instant of a yield, it can start its next job on the yielded card. The watcher's next poll, 3 seconds later, kills it.
 
+### 11.19 First looping results: step 5000 of the three end-to-end looped arms (2026-12-14, tracking subset)
+
+Evaluation gap after `A_loop` (user request), GPUs 2–5, 10:44–12:13 KST. **Tracking protocol only**: first 300 SA-Text lv2 images, seed 0, one step, adain, 1/2/4/8/16 passes with `--diagnostics`. This is not the locked decision protocol (four deciding sets, seeds 0 1 2), so no decision-rule verdict is drawn here. Paired analysis: `python -m looped_eval.analyze` (cluster bootstrap over source images, 297 sources), outputs in `/mnt/sdf/hyunbin/LoopedVOSR/eval/analysis/*_s5000_{ema,raw}.{json,txt}`. Gains are signed so that positive is better (LPIPS and DISTS: decrease).
+
+Raw means, EMA weights (raw weights in brackets where they differ in direction):
+
+| Model | Passes | PSNR-Y | SSIM-Y | LPIPS | DISTS | MUSIQ |
+|---|---|---|---|---|---|---|
+| Control `A_c1_pilot` | 1 | 24.908 | 0.7031 | 0.2006 | 0.1441 | 69.49 |
+| `A_loop_rms` | 1 / 2 / 4 / 16 | 24.901 / 24.933 / 24.939 / 24.938 | 0.7025 / 0.7040 / 0.7042 / 0.7042 | 0.2004 / 0.2000 / 0.2000 / 0.2000 | 0.1442 / 0.1444 / 0.1445 / 0.1446 | 69.51 / 69.59 / 69.62 / 69.63 |
+| `A_loop_hq` | 1 / 2 / 4 / 16 | 24.900 / 24.902 / 24.902 / 24.902 | 0.7028 / 0.7030 / 0.7030 / 0.7030 | 0.2003 / 0.2005 / 0.2005 / 0.2005 | 0.1442 | 69.50 / 69.52 / 69.52 / 69.52 |
+| `A_loop` (plain) | 1 / 2 / 4 / 16 | 24.871 / 24.882 / 24.854 / 24.840 | 0.7026 / 0.7032 / 0.7022 / 0.7017 | 0.2034 / 0.2038 / 0.2049 / 0.2051 | 0.1465 / 0.1485 / 0.1491 / 0.1494 | 69.58 / 69.69 / 69.74 / 69.75 |
+
+Paired gains, EMA, 95% intervals:
+
+- **`A_loop_rms`, recurrent 1→4:** PSNR +0.037 dB [+0.026, +0.050], SSIM +0.0017, LPIPS +0.0004 [−0.0002, +0.0009], DISTS −0.0003 [−0.0007, +0.0000], MUSIQ +0.12. Almost all of it is 1→2 (+0.032 dB); 2→4 adds +0.006; 4→8 and 8→16 are zero. Stable to 16 passes. At 1 pass it equals the control (joint training did not weaken the first exit). Total gain at 4 passes over the control: PSNR +0.030 dB [+0.013, +0.050], LPIPS and DISTS not distinguishable from zero.
+- **`A_loop_hq` (output feedback):** inert. Feedback magnitude rho = 0.018 of the anchor; 1→4 PSNR +0.003 [−0.000, +0.005]; level with the control.
+- **`A_loop` (plain hidden feedback):** active and harmful for fidelity. rho ≈ 0.93 (EMA) to 1.09 (raw): the fed-back state is as large as the input tokens. Correction gain G is negative at every transition. EMA 1→4: LPIPS −0.0015, DISTS −0.0026 (worse), PSNR −0.017; at 4 passes against the control: PSNR −0.054 dB, LPIPS −0.0043, DISTS −0.0050, MUSIQ +0.25. Raw weights are worse and keep degrading to 16 passes (PSNR 24.87 → 24.76).
+
+Correction diagnostics (latent, all pixels, transitions 1→2, 2→3, 3→4; `G = 2ra − r²` is the relative error reduction):
+
+| Run | Weights | r | a | G | rho |
+|---|---|---|---|---|---|
+| `A_loop_rms` | EMA | 0.142 / 0.048 / 0.025 | 0.089 / 0.027 / 0.003 | +0.0057 / +0.0004 / −0.0003 | 0.160 |
+| `A_loop_rms` | raw | 0.160 / 0.056 / 0.029 | 0.089 / 0.025 / 0.010 | +0.0032 / −0.0002 / −0.0001 | 0.189 |
+| `A_loop_hq` | EMA | 0.040 / 0.006 / 0.002 | 0.101 / −0.015 / −0.007 | +0.0059 / −0.0002 / 0.0000 | 0.018 |
+| `A_loop` | EMA | 0.204 / 0.099 / 0.060 | 0.072 / 0.028 / −0.005 | −0.0113 / −0.0043 / −0.0040 | 0.933 |
+| `A_loop` | raw | 0.254 / 0.127 / 0.079 | 0.091 / 0.013 / −0.006 | −0.0179 / −0.0125 / −0.0069 | 1.074 |
+
+Reading [mine]:
+- Only the normalised hidden loop helps, and by very little: +0.03 dB, with no perceptual gain. Its update is mostly orthogonal to the error (a ≈ 0.09), and the loop settles after the second pass. This is two-pass self-conditioning, not iterative refinement (11.16).
+- Output feedback learned to stay near zero. The plain loop's feedback is as large as its input and makes things worse.
+- The normalised loop's feedback is larger in the raw weights than in the EMA (rho 0.189 against 0.160), so the feedback layer was still growing at step 5000.
+- The frozen-backbone runs (now training) are the cleaner test of whether feedback can add anything when the backbone cannot absorb it.
+
