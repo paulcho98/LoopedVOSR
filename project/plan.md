@@ -562,3 +562,18 @@ Reading [mine]:
 - The normalised loop's feedback is larger in the raw weights than in the EMA (rho 0.189 against 0.160), so the feedback layer was still growing at step 5000.
 - The frozen-backbone runs (now training) are the cleaner test of whether feedback can add anything when the backbone cannot absorb it.
 
+### 11.20 Frozen-backbone runs at step 5000 (2026-12-14 20:56, tracking subset)
+
+Same protocol as 11.19. Pass 1 of both runs reproduces the control exactly (PSNR-Y 24.9083, LPIPS 0.2006, identical to `A_c1_pilot` step 5000 EMA), and `--assert_same_backbone` confirmed every non-feedback tensor bit for bit. Gains positive = better (LPIPS and DISTS: decrease), 95% cluster-bootstrap intervals, 297 sources.
+
+| Run | Weights | 1→4 PSNR-Y | 1→4 LPIPS | 1→4 DISTS | 1→4 MUSIQ |
+|---|---|---|---|---|---|
+| `A_fb_rms_frozen` | EMA | +0.008 [−0.005, +0.022] | +0.0016 [+0.0010, +0.0023] | +0.0010 [+0.0006, +0.0014] | −0.12 [−0.18, −0.05] |
+| `A_fb_rms_frozen` | raw | +0.010 [−0.002, +0.024] | +0.0012 [+0.0005, +0.0018] | +0.0008 [+0.0004, +0.0012] | −0.28 [−0.36, −0.21] |
+| `A_fb_hq_frozen` | EMA | −0.014 [−0.018, −0.010] | +0.0011 [+0.0008, +0.0014] | +0.0009 [+0.0008, +0.0011] | +0.02 [−0.01, +0.05] |
+| `A_fb_hq_frozen` | raw | −0.008 [−0.012, −0.004] | +0.0011 [+0.0007, +0.0014] | +0.0008 [+0.0007, +0.0010] | +0.00 [−0.03, +0.03] |
+
+- Both feedback modules, trained alone on a frozen control, give a small, clearly non-zero perceptual gain: LPIPS 0.2006 → 0.1990 (−0.8% relative) and DISTS 0.1441 → 0.1431. PSNR is flat (hidden) or slightly lower (clean latent).
+- Again almost all of it arrives at the second pass; passes 3–16 change nothing.
+- Scale [mine]: fine-tuning alone moved LPIPS by 0.054 on this subset; the feedback adds about 3% of that. Whether a parameter-matched single-pass adapter (about 1M parameters, same loss) would get the same is untested (11.16); without that control the gain cannot be attributed to looping rather than extra trainable capacity.
+
