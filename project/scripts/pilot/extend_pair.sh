@@ -11,8 +11,8 @@ CARDS=${CARDS:-2,3,4,5}; STEPS=${STEPS:-15000}
 say() { echo "[$(kst) KST] $*"; }
 gone() { ! pgrep -f "output_dir=$RUNS/$1( |$)|--config configs/looped/$1\.yml" > /dev/null; }
 port=29660
-for pair in "A_c1 A_c1_pilot" "A_loop_rms A_loop_rms"; do
-  read -r cfg run <<< "$pair"
+for pair in ${PAIRS:-A_loop_rms:A_loop_rms}; do   # config:run, in order (user 2026-12-15: loop first, control optional later)
+  cfg=${pair%%:*}; run=${pair#*:}
   n=0
   until [ -z "$(nvidia-smi -i "$CARDS" --query-compute-apps=pid --format=csv,noheader)" ]; do
     n=$((n + 1)); [ $n -ge 60 ] && { say "EXTEND_STOP: cards $CARDS not free for 60 minutes before $run"; exit 1; }
