@@ -577,3 +577,32 @@ Same protocol as 11.19. Pass 1 of both runs reproduces the control exactly (PSNR
 - Again almost all of it arrives at the second pass; passes 3–16 change nothing.
 - Scale [mine]: fine-tuning alone moved LPIPS by 0.054 on this subset; the feedback adds about 3% of that. Whether a parameter-matched single-pass adapter (about 1M parameters, same loss) would get the same is untested (11.16); without that control the gain cannot be attributed to looping rather than extra trainable capacity.
 
+### 11.21 Trend over checkpoints, all set-A runs (2026-12-15 01:21, tracking subset)
+
+58 tracking evaluations (2026-12-14 20:05 to 2026-12-15 01:21), on 8 GPUs after the user lifted the 4-card cap for evaluation. All succeeded; no preemption. The full protocol was dropped at the user's request. Steps 1000 to 4000: 1/2/4 passes with diagnostics; step 5000: 1 to 16 passes. Same subset as 11.19: 300 SA-Text lv2 images, seed 0. One noise seed means single differences below about 0.015 dB or 0.0007 LPIPS are noise. The trend across five checkpoints is the signal.
+
+Gain from 1 to 4 passes, same checkpoint; positive is better; rho is the feedback size relative to the anchor:
+
+| Run | Weights | 1000 | 2000 | 3000 | 4000 | 5000 |
+|---|---|---|---|---|---|---|
+| `A_loop_rms` | EMA, PSNR dB | −0.044 | −0.011 | +0.008 | +0.022 | +0.037 |
+| `A_loop_rms` | raw, PSNR dB | −0.017 | −0.005 | −0.004 | +0.039 | +0.016 |
+| `A_loop_rms` | rho (EMA) | 0.049 | 0.082 | 0.111 | 0.137 | 0.160 |
+| `A_loop_rms_bp2` | EMA, PSNR dB | −0.048 | −0.012 | +0.001 | +0.020 | +0.031 |
+| `A_loop_rms_bp2` | raw, PSNR dB | +0.004 | +0.005 | −0.001 | +0.017 | +0.037 |
+| `A_loop_hq` | EMA, PSNR dB | −0.001 | +0.002 | 0.000 | +0.002 | +0.003 |
+| `A_loop` | raw, LPIPS ×10⁻³ | −1.95 | −3.54 | −4.68 | −6.22 | −7.27 |
+| `A_fb_rms_frozen` | EMA, LPIPS ×10⁻³ | +0.93 | +1.34 | +1.56 | +1.76 | +1.62 |
+| `A_fb_hq_frozen` | EMA, LPIPS ×10⁻³ | +0.35 | +0.60 | +0.80 | +1.00 | +1.10 |
+
+Control at 1 pass, PSNR-Y (EMA / raw): step 1000 24.65 / 24.85; 2000 24.85 / 24.86; 3000 24.88 / 24.86; 4000 24.88 / 24.85; 5000 24.91 / 24.87. The raw control has been flat since step 1000; the EMA rise is lag catching up.
+
+`A_loop_rms_bp2` at step 5000 (EMA): 1→4 PSNR +0.031 [+0.021, +0.043], LPIPS +0.0006 [+0.0001, +0.0011]. At 4 passes against the control: PSNR +0.008 [−0.019, +0.032], LPIPS +0.0013 [−0.0004, +0.0027]. Its first exit is a little weaker than the control's (−0.023 dB at 1 pass). This is no better than gradient through the last pass only.
+
+Reading [mine]:
+- **The only rising signal is the normalised hidden loop's PSNR gain from extra passes.** It rises about +0.02 dB per 1,000 steps in the EMA weights, roughly in step with its feedback size, from both `A_loop_rms` and `A_loop_rms_bp2`. Its LPIPS gain stays at noise level throughout.
+- **Gradient through two passes adds nothing** over the last pass alone.
+- **Output feedback trained end to end stays inert.** The plain loop gets steadily worse as its feedback grows.
+- **The frozen runs' perceptual gain** levels off for hidden feedback after step 4000 (about 0.0017 LPIPS). For clean-latent feedback it is still creeping up (0.35 to 1.1 ×10⁻³ over 5,000 steps).
+- **The extension candidate:** only the `A_c1_pilot` / `A_loop_rms` pair, resumed together from step 5000 so it stays paired. All other arms can stop.
+
