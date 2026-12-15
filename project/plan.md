@@ -737,3 +737,74 @@ Reading [mine]:
 - **The one case of structure emerging over later passes** (the facade at lv3) is the behaviour the project set out to find. It is three clear images in 300 and does not appear in the Real-Text aggregate.
 - **The decision rule of 11.4 would still not be met**: DISTS does not improve on three of four sets and PSNR is down on Real-Text.
 - **For the arbitrary-scale decision:** the perceptual gain is present on all four sets and larger where the input is worse or unfamiliar, which is the direction that experiment needs; its late-pass readout is supported only by the lv3 tail. Undecided (user).
+
+### 11.25 Zero-shot magnification and output-size test of the step-15000 checkpoint (2026-12-15 16:10)
+
+Asked for by the user (the design came from the Antigravity discussion; changes mine): does the gain from extra passes grow at higher magnification, or at a larger output, on the existing checkpoint? `A_loop_rms` step 15000 EMA, which was trained at ×4 and 512 output only, is evaluated without any training at seven magnifications and at 1024 output. K = 1, 2, 4 passes, seed 0, one step, adain. GPU 0 only, 14:49 to 16:07, no preemption.
+
+**How it was run.** Evaluation with the reviewed code of the arbitrary-scale clone (`asr.protocol controlled`, `asr.eval_asr`; `asr_prep/asr_20261214_opus`, head `b09ca11`, unmodified; its first GPU use). Inputs: 512 crops from SA-Text test (first 100), DIV2K_V2_val (one crop per scene, 92) and RealCE val 52mm (centre crop of the first 50 photographs); each crop at ×2, ×4, ×5.3, ×8, ×10.7, ×12, ×16 in two families, bicubic (clean downsampling) and complex (the realistic degradation, one draw per crop with the same physical parameters at every scale); and the centre 1024 crop of the same 50 RealCE photographs at ×4 (LR 256) and ×8 (LR 128). The same noise per crop at every scale, family and K. Scripts, runbook and commands: `project/scripts/zeroshot/` (written by an Opus agent; Codex `gpt-6.3-astra` Gate 2: round 1 FAIL on the parity tooling with the analysis confirmed correct, round 2 PASS_WITH_MINORS, minors fixed; `eval/zeroshot_scale/reviews/`). Data, units, analysis and figures: `eval/zeroshot_scale/` (analysis `analysis/full.{txt,json}`).
+
+**Parity gate before any new number.** On the first 100 SA-Text lv2 pairs the clone's evaluator reproduces the main evaluator's per-image results to within 0.00015 LPIPS, 0.006 dB PSNR-Y and 0.033 MUSIQ; two runs of the main evaluator on identical inputs differ by up to 0.00012, 0.004 and 0.048. Means agree to five decimals; the reviewer's own check puts the largest discrepancy in a mean gain at 0.2–1.1% of the effects reported here. The pass-consistency check (`--check_trace`) is exact at 512 and at 1024. `analysis/parity_r2.json`.
+
+Gain from 1 to 4 passes, positive = better, source-level bootstrap; * = 95% interval excludes zero.
+
+Bicubic inputs, PSNR-Y (dB):
+
+| Set | ×2 | ×4 | ×5.3 | ×8 | ×10.7 | ×12 | ×16 |
+|---|---|---|---|---|---|---|---|
+| SA-Text (100 crops) | +0.092* | +0.079* | +0.056* | +0.053* | +0.103* | +0.125* | +0.127* |
+| DIV2K (92 crops) | +0.097* | +0.076* | +0.048* | +0.041* | +0.066* | +0.058* | +0.097* |
+| RealCE (50 crops) | +0.127* | +0.138* | +0.105* | +0.176* | +0.232* | +0.227* | +0.260* |
+
+Bicubic inputs, LPIPS:
+
+| Set | ×2 | ×4 | ×5.3 | ×8 | ×10.7 | ×12 | ×16 |
+|---|---|---|---|---|---|---|---|
+| SA-Text (100 crops) | +0.0019* | +0.0009* | +0.0010* | +0.0029* | +0.0016* | +0.0016 | +0.0052* |
+| DIV2K (92 crops) | +0.0023* | +0.0010 | +0.0002 | +0.0009 | +0.0032* | +0.0024* | +0.0056* |
+| RealCE (50 crops) | +0.0008 | +0.0013 | +0.0013 | −0.0003 | +0.0009 | +0.0013 | +0.0052 |
+
+Complex inputs, PSNR-Y (dB):
+
+| Set | ×2 | ×4 | ×5.3 | ×8 | ×10.7 | ×12 | ×16 |
+|---|---|---|---|---|---|---|---|
+| SA-Text (100 crops) | +0.038* | +0.038* | +0.030* | +0.038* | +0.020 | +0.021 | +0.002 |
+| DIV2K (92 crops) | +0.030* | +0.013 | +0.006 | −0.001 | −0.003 | −0.016 | −0.039* |
+| RealCE (50 crops) | +0.057* | +0.046 | +0.088* | +0.038 | +0.029 | +0.023 | −0.011 |
+
+Complex inputs, LPIPS:
+
+| Set | ×2 | ×4 | ×5.3 | ×8 | ×10.7 | ×12 | ×16 |
+|---|---|---|---|---|---|---|---|
+| SA-Text (100 crops) | +0.0018* | +0.0023* | +0.0020* | +0.0012 | −0.0013 | +0.0002 | −0.0006 |
+| DIV2K (92 crops) | +0.0013 | +0.0011 | +0.0021 | −0.0016 | −0.0011 | +0.0010 | −0.0051* |
+| RealCE (50 crops) | +0.0053 | +0.0014 | +0.0097* | +0.0039 | −0.0002 | +0.0058 | −0.0149* |
+
+For scale, one-pass LPIPS at ×4 / ×8 / ×16: bicubic SA-Text 0.146 / 0.198 / 0.281; DIV2K 0.181 / 0.254 / 0.349; RealCE 0.163 / 0.192 / 0.248; complex SA-Text 0.258 / 0.344 / 0.473; DIV2K 0.319 / 0.413 / 0.545; RealCE 0.241 / 0.308 / 0.457.
+
+Gain at ×16 minus gain at ×4 on the same crops (1→4): bicubic LPIPS +0.0043 [+0.0019, +0.0070] on SA-Text, +0.0046 [+0.0018, +0.0074] on DIV2K, +0.0039 [−0.0060, +0.0116] on RealCE; bicubic PSNR-Y +0.048 [+0.017, +0.080], +0.022 [−0.014, +0.062], +0.122 [+0.020, +0.228]; complex LPIPS −0.0029 [−0.0083, +0.0028], −0.0062 [−0.0112, −0.0014], −0.0164 [−0.0338, −0.0013]. The gain from pass 2 to pass 4 is within ±0.001 LPIPS of zero in every bicubic cell and reaches +0.05 dB PSNR-Y only for RealCE at ×16; in the complex cells at ×16 it is negative (PSNR-Y −0.012, −0.019, −0.032; LPIPS −0.0019, −0.0025, −0.0078).
+
+1024 output (RealCE, 50 photographs, batch 2):
+
+| Case | One-pass PSNR-Y / LPIPS | 1→4 PSNR-Y | 1→4 LPIPS | Crops improved (LPIPS) | 2→4 LPIPS |
+|---|---|---|---|---|---|
+| Bicubic ×4 (256 → 1024) | 27.68 / 0.2247 | +0.024 [−0.036, +0.092] | −0.0060 [−0.0103, −0.0023] | 26% | −0.0004 [−0.0012, +0.0003] |
+| Bicubic ×8 (128 → 1024) | 24.68 / 0.3272 | −0.100 [−0.181, −0.027] | −0.0139 [−0.0209, −0.0077] | 30% | −0.0031 [−0.0067, −0.0004] |
+| Complex ×4 | 23.37 / 0.4032 | −0.231 [−0.361, −0.116] | −0.0119 [−0.0169, −0.0074] | 18% | −0.0023 [−0.0060, +0.0008] |
+| Complex ×8 | 22.12 / 0.4448 | −0.004 [−0.072, +0.083] | −0.0018 [−0.0088, +0.0081] | 40% | −0.0026 [−0.0049, −0.0009] |
+
+The same photographs at 512 output (centre 512 crop), bicubic ×4: one pass 29.72 dB / 0.1629, 1→4 PSNR-Y +0.138 [+0.095, +0.185], LPIPS +0.0013 [−0.0004, +0.0030].
+
+Images (`eval/zeroshot_scale/figs/<set>/<family>/<scale>/<pair>/sheet.png`; the four largest LPIPS gains and losses in four cells, regenerated and checked against the stored values):
+- SA-Text bicubic ×16, largest gain (`sa_827929_crop_1`, LPIPS 0.381 / 0.298 / 0.292): the second pass lays a fine texture over a wall that one pass leaves smooth, and sharpens edges; the ground truth wall is marble.
+- DIV2K complex ×16, largest loss (`0866_pch_00018`, 0.450 / 0.512 / 0.535): extra passes put a mesh-like texture on a penguin's smooth belly.
+- RealCE 1024 bicubic ×8, largest loss (`ip11pro_output_TextSR_renew_17`, 0.349 / 0.387 / 0.455, PSNR-Y 23.33 / 22.86 / 22.38): each extra pass strengthens a horizontal comb-like artifact across lines of text.
+
+Reading [mine]:
+- **On clean inputs the gain from extra passes is present at every magnification and is largest at the extremes.** It is clearly larger at ×16 than at ×4 (LPIPS five to six times, on SA-Text and DIV2K), but it does not rise steadily: on those two sets it is smallest between ×4 and ×8, and ×2 gains more than ×4. On RealCE the PSNR gain rises with magnification from ×5.3 up and the LPIPS gain is not distinguishable from zero at any magnification (50 crops). The whole effect stays small: at ×16 it is about 2% of the one-pass LPIPS and +0.10 to +0.26 dB.
+- **On realistically degraded inputs there is no growth.** The gain is present near the training magnification (×2 to ×5.3), absent from ×8 on, and at ×16 extra passes make LPIPS worse on two of three sets (DIV2K and RealCE) and DISTS lower on all three (clearly on DIV2K).
+- **It remains a second-pass effect.** Passes 3 and 4 add almost nothing on clean inputs at any magnification and do the damage on complex ×16 inputs. No sign of multi-pass refinement appearing at higher magnification.
+- **At 1024 output the loop hurts.** On the photographs where extra passes help at 512, they make LPIPS worse in 70–82% of crops in three of the four 1024 cells (the fourth, complex ×8, shows no clear change), and PSNR too at bicubic ×8 and complex ×4. The one-pass model is already weaker at 1024 than at 512 on the same scenes, and the loop amplifies a periodic artifact. The hypothesis that a larger canvas gives later passes more to refine is not supported zero-shot.
+- **Same mechanism as 11.24:** what the extra pass adds is texture. Where texture is called for (a marble wall) scores improve; where it is not (a smooth surface) or where the model is outside its training range (the 4,096-token grid of a 1024 output, heavy realistic degradation at ×16) it adds artifacts.
+- **What this does not show.** Everything is zero-shot: the checkpoint saw only ×4 at 512. Poor behaviour at complex ×16 and at 1024 says the loop as trained does not transfer there, not what a loop trained at those magnifications or sizes would do. The bicubic growth at ×16 is the only support here for "more benefit at higher magnification", and bicubic is not the blind setting the user is targeting. One seed; RealCE has 50 crops and wide intervals.
+- **For the direction decision:** no support for late-pass refinement at higher magnification (the arbitrary-scale brief's primary readout), weak support for a larger second-pass gain at high magnification on clean inputs, and a warning that the loop is fragile outside its training distribution. Undecided (user).
