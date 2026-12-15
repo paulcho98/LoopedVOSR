@@ -1,23 +1,16 @@
 Continue the LoopedVOSR project. You have no memory of the previous session, so start by reading
-/mnt/sde/hyunbin/LoopedVOSR/HANDOFF.md in full, then section 11.11 onward of
+/mnt/sde/hyunbin/LoopedVOSR/HANDOFF.md in full, then sections 11.19 to 11.22 of
 /mnt/sde/hyunbin/LoopedVOSR/plan.md. The handoff file is authoritative for the current state,
-the standing rules, the decisions I have already made, and the ordered next steps.
+the standing rules (GPU cap, borrowed GPUs, disk, reviewer), the decisions I have already made,
+and the open decisions.
 
 Then:
-1. Tell me in a few lines what state you found (what is valid, what is waiting, what runs next),
-   so I can confirm you picked it up correctly.
-2. Message the lipforcing session (ListAgents, then SendMessage) with this session's name and ask
-   whether its all-clear has been sent. It has full priority on GPUs and storage, always. Do not
-   start anything on any GPU until it has given the all-clear AND nvidia-smi shows the cards empty.
-3. Once the cards are free, follow the "Next steps" in the handoff file in order: the GPU checks
-   first (all must pass before any looped run), then the set A stage wave by wave, tracking each
-   1000-step checkpoint, then the step-5000 evaluation and OCR, then loss sets B and C.
-4. Report to me after the pilot, or earlier if a stop rule fires, a GPU check fails, or lipforcing
-   asks for cards back.
+1. Tell me in a few lines what state you found: what has been run, what the results say, what is
+   still running or unfinished, and which decisions are waiting for me.
+2. Finish the small leftovers the handoff lists under "Still to do from this session" (CPU only,
+   or the evaluations already queued), and keep the handoff and plan.md current.
+3. Do not start any new training or large evaluation until I decide what comes next. Stay within
+   the GPU cap in the handoff, keep yield_watch.sh running before any GPU job, and acknowledge
+   other sessions' GPU notices without touching their cards.
 
-Do not re-ask decisions listed in the handoff file. Keep the handoff file and plan.md current as
-you go, and commit and push after each reviewed change or completed stage.
-
-(If the GPUs are already free when you paste this, add the line below. It matters when the new
-session is not named looped_sr, because lipforcing's all-clear would not have reached it.)
-Lipforcing has given the all-clear; the GPUs are free.
+Do not re-ask decisions listed in the handoff file. Commit and push after each completed change.

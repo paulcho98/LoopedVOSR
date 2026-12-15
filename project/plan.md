@@ -606,3 +606,32 @@ Reading [mine]:
 - **The frozen runs' perceptual gain** levels off for hidden feedback after step 4000 (about 0.0017 LPIPS). For clean-latent feedback it is still creeping up (0.35 to 1.1 ×10⁻³ over 5,000 steps).
 - **The extension candidate:** only the `A_c1_pilot` / `A_loop_rms` pair, resumed together from step 5000 so it stays paired. All other arms can stop.
 
+### 11.22 `A_loop_rms` extended to 15,000 updates (2026-12-15, tracking subset)
+
+User decision (2026-12-15 03:30): extend the normalised loop, the only arm whose recurrent gain was still rising, on 4 GPUs; the control was not needed "at the moment". `A_loop_rms` resumed from its full step-5000 state at 03:34 (reseeded with seed + 5000, logged in `resume_events.jsonl`) and reached 15,000 at 09:52, about 2.2 s per update. The control `A_c1_pilot` was started first and stopped at step 5071 before writing a checkpoint, so its full step-5000 state is intact and it can still be extended on the same data stream.
+
+Training loss (MSE + 2 × LPIPS-VGG, mean per 1,000 updates, ±0.0017): 0.692 at 4,000–4,999, 0.686 at 5,000–5,999, 0.678 at 9,000–9,999, 0.673 at 13,000–13,800. Still falling, about −0.002 per 1,000 updates. Over the first 5,000 updates, where the control saw identical data, the looped run's loss was lower by 0.000 / 0.0007 / 0.0015 / 0.0016 / 0.0023 per 1,000-update bin.
+
+Gain from 1 to 4 passes, same checkpoint, EMA weights, 300 SA-Text lv2 images, seed 0 (positive = better):
+
+| Step | PSNR-Y at 1 pass | LPIPS at 1 pass | 1→4 PSNR | 1→4 LPIPS | 1→4 DISTS | rho |
+|---|---|---|---|---|---|---|
+| 5000 | 24.901 | 0.2004 | +0.037 | +0.0004 | −0.0003 | 0.160 |
+| 6000 | 24.902 | 0.1999 | +0.040 | +0.0006 | −0.0003 | 0.180 |
+| 8000 | 24.905 | 0.1994 | +0.046 | +0.0010 | 0.0000 | 0.209 |
+| 10000 | 24.898 | 0.1987 | +0.054 | +0.0010 | +0.0004 | 0.229 |
+| 12000 | 24.899 | 0.1976 | +0.062 | +0.0011 | 0.0000 | 0.246 |
+| 14000 | 24.913 | 0.1977 | +0.066 | +0.0017 | +0.0002 | 0.261 |
+| 15000 | 24.914 | 0.1975 | +0.072 | +0.0013 | +0.0002 | 0.268 |
+
+Step 15000 with intervals (`eval/analysis/A_loop_rms_s15000_{ema,raw}.txt`):
+- EMA: 1→2 PSNR +0.061 [+0.048, +0.076]; 1→4 PSNR +0.072 [+0.054, +0.092], LPIPS +0.0013 [+0.0007, +0.0020], DISTS +0.0002 [−0.0003, +0.0007], MUSIQ +0.07 (n.s.); 4→8 zero (stable).
+- Raw: 1→4 PSNR +0.059 [+0.041, +0.078], LPIPS +0.0009 [+0.0000, +0.0018], MUSIQ −0.30.
+- The raw-weight trend for 6000–14000 was still being evaluated at the time of writing (`eval/A_loop_rms_step<N>_raw/`).
+
+Reading [mine]:
+- **Tripling the training doubled the recurrent gain**, from +0.037 to +0.072 dB. It grows roughly with the feedback size, and more slowly after step 10000.
+- **The gain is statistically clear and practically negligible.** It is 1–3% of what fine-tuning alone gives (+1.96 dB, LPIPS −0.054), DISTS does not move, and about 85% of it comes from the second pass.
+- **No total-gain comparison past 5,000:** the control was not extended. At step 5000 the recurrent gain and the gain over the control were nearly equal.
+- **Conclusion for loss set A at ×4 on SA-Text:** the loop is active but negligible. The decision rule of 11.4 would not be met; it was not formally evaluated with the full protocol (user: not worth it unless something shows a meaningful change).
+
