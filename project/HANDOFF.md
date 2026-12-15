@@ -4,7 +4,7 @@ Read this file first, then `project/plan.md` sections 11.19–11.22 for the resu
 
 ---
 
-## State at Tue 2026-12-15 11:05 KST
+## State at Tue 2026-12-15 11:13 KST
 
 ### In one paragraph
 
@@ -14,13 +14,13 @@ Set A (loss = pixel MSE + 2 × LPIPS-VGG on the one-step output, SA-Text, 5,000 
 
 | Job | Cards | Ends about | Output |
 |---|---|---|---|
-| `A_loop_rms` raw-weight trend, 1/2/4 passes: one worker left (GPU 4) doing 8000, then 11000, 9000, 7000 (queue `logs/track/queue_1215_091955.txt`) | 4 | 12:30 | `eval/A_loop_rms_step<N>_raw/` |
+| `A_loop_rms` raw-weight trend, 1/2/4 passes: one worker left (GPU 4): 8000 done, 11000 running, then 9000, 7000 (queue `logs/track/queue_1215_091955.txt`) | 4 | 12:00 | `eval/A_loop_rms_step<N>_raw/` |
 | `yield_watch.sh` (CPU) | — | keeps running | `logs/yield_events.log` |
 | `prune_ckpts.sh watch 120` (CPU, PID 1074216) | — | keeps running | `logs/prune.log` |
 
 All paths in this file below `/mnt/sdf/hyunbin/LoopedVOSR/` unless absolute. When the evaluations above finish, nothing of ours is on any GPU. Card 7 was used with the user's explicit permission ("if we have GPUs free use one"); the standing cap is 4 GPUs (rule 2).
 
-**Preemption, 2026-12-15 11:04:** another session's training (`dev.py`, from another Claude scratchpad) started on GPUs 2 and 7 while our raw-trend evaluations ran there; `yield_watch.sh` stopped our two jobs (raw 6000 and raw 13000, each left with 1 of 3 units) and never touched theirs. As the rule says, they are not restaged: the raw trend will lack 6000 and 13000 (EMA, the primary weights, is complete for every step). Raw 10000, 12000, 14000 and 15000 are complete.
+**Preemption, 2026-12-15 11:04:** another session's training (`dev.py`, from another Claude scratchpad) started on GPUs 2 and 7 while our raw-trend evaluations ran there; `yield_watch.sh` stopped our two jobs (raw 6000 and raw 13000, each left with 1 of 3 units) and never touched theirs. As the rule says, they are not restaged: the raw trend will lack 6000 and 13000 (EMA, the primary weights, is complete for every step). Raw 8000, 10000, 12000, 14000 and 15000 are complete. Source of those jobs (looked up read-only at the user's request, nothing touched): a Claude Code session of the machine's other user `jinlovespho` (config `/home/cvlab20/claude_pho_cfg`, project `/mnt/nvme1n1/jinlovespho/26_fall_class/Project3`, tmux `tfo`, started 10:39), running a course-project sweep (`/tmp/claude-1001/s/363133299109/scratchpad/dev.py`, GPT-2 vision-language training, 5–25 GB, 1–4 minutes per run) launched with `CUDA_VISIBLE_DEVICES=<n> nohup` on any card, including ones we hold. It is not in `ListAgents`, so it cannot be messaged; more waves are possible. The earlier `looped_sr` session (the one that wrote this file until 11:06) was stopped by the user; this session is the only writer now.
 
 **Still to do from this session:** when the raw trend (6000–14000) finishes (step 15000 is complete, 1–16 passes), add the raw rows to plan 11.22 (they are marked as still being evaluated there). The EMA trend is complete for every 1,000 steps and is in the 11.22 table (steps 7000, 9000, 11000, 13000 added 11:00). Step 15000 is already analysed (`eval/analysis/A_loop_rms_s15000_{ema,raw}.txt`, transitions 1-2, 2-4, 4-8, 1-4).
 
@@ -118,6 +118,10 @@ Isolated clone `asr_prep/asr_20261214_opus`, branch `asr-prep`, base `a6382bb`, 
 - Correction diagnostics are valid for one-step sampling only.
 - Evaluations run about 12 min (1/2/4 passes) to 50 min (1–16 passes) each on a quiet machine, twice that when 8 run at once under heavy host load.
 - The GPU gradient check (`tests/gpu_feedback_grad_check.py`) passes (78/78) after a test-only memory fix.
+- **`args.json` is overwritten on resume** (verified 2026-12-15). `A_loop_rms` units up to step 5000 carry `args_json_sha256` `f13e4af5…`, units from 6000 on `fac9eb02…`; `A_c1_pilot`'s current `args.json` (`270fe853…`, `max_train_steps` 15000 from the stopped extension) no longer matches its step-5000 units (`d71fbebc…`). `analyze.py` requires one identity per side, so any new evaluation of those checkpoints (another dataset, more seeds) must go under a fresh `--tag` or it will not combine with the existing units.
+- **`B_loop.yml` and `C_loop.yml` have no `loop_state_norm` line**, so they would run the plain unnormalised loop, the arm that was harmful in set A. Set `rms` before any set B or C run.
+- `--pixel_diagnostics` (pixel-space text / non-text diagnostics) is implemented in `eval_looped.py` but `track_eval.sh` never passes it; every unit so far has `pixel_diagnostics: 0`.
+- Two outside reviews exist and are not otherwise tracked here: a code and plan audit of 2026-12-14 (`/mnt/sde/hyunbin/LoopedVOSR/LoopedVOSR_comprehensive_review.md`, findings R-01 to R-14; R-05, R-10 and R-12 are the three items above and are still open) and an Antigravity review of the results of 2026-12-15 10:26 (conversation `53e53c18-5b9a-4157-a4fd-514f650873a8` under `~/.gemini/antigravity-cli/brain/`). Checked against the files on 2026-12-15: its numbers reproduce; its text-region and `A_loop_hq` "fan-in" leads are weaker than stated (per-image text advantage about 2 SE at the second pass, zero at later passes; equal latent gain did not show up in pixels for `A_loop_hq`).
 - Before making the repository public: add change notices to the three modified upstream files (Apache-2.0) and remove server paths and scheduling notes from `plan.md` and the review transcripts.
 
 ## History (condensed; full detail in plan 11 and git log)
