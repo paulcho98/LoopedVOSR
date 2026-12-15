@@ -14,11 +14,13 @@ Set A (loss = pixel MSE + 2 × LPIPS-VGG on the one-step output, SA-Text, 5,000 
 
 | Job | Cards | Ends about | Output |
 |---|---|---|---|
-| `A_loop_rms` raw-weight trend 6000–14000, 1/2/4 passes (`track_wave.sh`, queue `logs/track/queue_1215_091955.txt`) | 2, 4, 7 | 11:45 | `eval/A_loop_rms_step<N>_raw/` |
-| `yield_watch.sh` (CPU) | — | keeps running | `logs/yield_events.log` (never fired) |
+| `A_loop_rms` raw-weight trend, 1/2/4 passes: one worker left (GPU 4) doing 8000, then 11000, 9000, 7000 (queue `logs/track/queue_1215_091955.txt`) | 4 | 12:30 | `eval/A_loop_rms_step<N>_raw/` |
+| `yield_watch.sh` (CPU) | — | keeps running | `logs/yield_events.log` |
 | `prune_ckpts.sh watch 120` (CPU, PID 1074216) | — | keeps running | `logs/prune.log` |
 
 All paths in this file below `/mnt/sdf/hyunbin/LoopedVOSR/` unless absolute. When the evaluations above finish, nothing of ours is on any GPU. Card 7 was used with the user's explicit permission ("if we have GPUs free use one"); the standing cap is 4 GPUs (rule 2).
+
+**Preemption, 2026-12-15 11:04:** another session's training (`dev.py`, from another Claude scratchpad) started on GPUs 2 and 7 while our raw-trend evaluations ran there; `yield_watch.sh` stopped our two jobs (raw 6000 and raw 13000, each left with 1 of 3 units) and never touched theirs. As the rule says, they are not restaged: the raw trend will lack 6000 and 13000 (EMA, the primary weights, is complete for every step). Raw 10000, 12000, 14000 and 15000 are complete.
 
 **Still to do from this session:** when the raw trend (6000–14000) finishes (step 15000 is complete, 1–16 passes), add the raw rows to plan 11.22 (they are marked as still being evaluated there). The EMA trend is complete for every 1,000 steps and is in the 11.22 table (steps 7000, 9000, 11000, 13000 added 11:00). Step 15000 is already analysed (`eval/analysis/A_loop_rms_s15000_{ema,raw}.txt`, transitions 1-2, 2-4, 4-8, 1-4).
 
