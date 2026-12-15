@@ -632,11 +632,12 @@ Step 15000 with intervals (`eval/analysis/A_loop_rms_s15000_{ema,raw}.txt`):
 - EMA: 1→2 PSNR +0.061 [+0.048, +0.076]; 1→4 PSNR +0.072 [+0.054, +0.092], LPIPS +0.0013 [+0.0007, +0.0020], DISTS +0.0002 [−0.0003, +0.0007], MUSIQ +0.07 (n.s.); 4→8 zero (stable).
 - Raw: 1→4 PSNR +0.059 [+0.041, +0.078], LPIPS +0.0009 [+0.0000, +0.0018], MUSIQ −0.30.
 
-Raw weights, same protocol (added 2026-12-15 11:40; `eval/A_loop_rms_step<N>_raw/`):
+Raw weights, same protocol (added 2026-12-15 11:36, step 7000 at 12:10; `eval/A_loop_rms_step<N>_raw/`):
 
 | Step | PSNR-Y at 1 pass | LPIPS at 1 pass | 1→4 PSNR | 1→4 LPIPS | 1→4 DISTS | rho |
 |---|---|---|---|---|---|---|
 | 5000 | 24.908 | 0.2042 | +0.016 | +0.0010 | +0.0004 | 0.189 |
+| 7000 | 24.886 | 0.2002 | +0.036 | +0.0013 | +0.0002 | 0.218 |
 | 8000 | 24.790 | 0.2013 | +0.050 | +0.0014 | +0.0005 | 0.227 |
 | 9000 | 24.788 | 0.2015 | +0.007 | +0.0018 | +0.0008 | 0.234 |
 | 10000 | 24.888 | 0.2012 | +0.063 | +0.0010 | +0.0005 | 0.239 |
@@ -645,7 +646,7 @@ Raw weights, same protocol (added 2026-12-15 11:40; `eval/A_loop_rms_step<N>_raw
 | 14000 | 24.851 | 0.2001 | +0.049 | +0.0015 | +0.0009 | 0.272 |
 | 15000 | 24.927 | 0.2019 | +0.059 | +0.0009 | +0.0002 | 0.280 |
 
-- Steps 6000 and 13000 are missing: their evaluations were stopped at 11:04 by the borrowed-GPU rule when another user's jobs started on GPUs 2 and 7, and were not restaged. Step 7000 was moved to GPU 5 and is added below when it finishes.
+- Steps 6000 and 13000 are missing: their evaluations were stopped at 11:04 by the borrowed-GPU rule when another user's jobs started on GPUs 2 and 7, and were not restaged. Step 7000 was moved to GPU 5 and finished at 12:07.
 - The raw weights are noisy from one checkpoint to the next: PSNR-Y at 1 pass moves between 24.72 and 24.94, and the 1→4 PSNR gain between +0.007 and +0.063, with no clear trend. The EMA weights are the ones to read. The raw LPIPS gain is positive at every step (+0.0009 to +0.0018) and so is the raw DISTS gain (+0.0002 to +0.0009), a little more than in the EMA weights.
 
 Reading [mine]:
@@ -655,3 +656,49 @@ Reading [mine]:
 - **No total-gain comparison past 5,000:** the control was not extended. At step 5000 the recurrent gain and the gain over the control were nearly equal.
 - **Conclusion for loss set A at ×4 on SA-Text:** the loop is active but negligible. The decision rule of 11.4 would not be met; it was not formally evaluated with the full protocol (user: not worth it unless something shows a meaningful change).
 
+### 11.23 Does the gain grow as the input gets worse? `A_loop_rms` step 15000 on lv1, lv2, lv3 (2026-12-15 12:10)
+
+Asked for by the user as evidence for the arbitrary-scale decision: if recurrence helps more on harder inputs, the gain from extra passes should rise from SA-Text lv1 to lv3. Same checkpoint (step 15000, EMA), same 300 crops at the three degradation levels (297 sources), seed 0, one step, adain, 1/2/4 passes. lv2 is the unit of 11.22; lv1 and lv3 were run on GPU 5 with `--diagnostics --pixel_diagnostics 300` (11:28 to 11:56, no preemption). Paired analysis: `eval/analysis/A_loop_rms_s15000_ema_levels.{txt,json}`. Degradation level is a stand-in for magnification, not the same thing. Positive = better.
+
+Means at 1 / 2 / 4 passes:
+
+| Level | PSNR-Y | LPIPS | DISTS | MUSIQ |
+|---|---|---|---|---|
+| lv1 | 24.788 / 24.887 / 24.912 | 0.1737 / 0.1728 / 0.1725 | 0.1278 / 0.1277 / 0.1277 | 70.12 / 70.14 / 70.16 |
+| lv2 | 24.914 / 24.974 / 24.985 | 0.1975 / 0.1963 / 0.1962 | 0.1411 / 0.1408 / 0.1409 | 69.33 / 69.33 / 69.40 |
+| lv3 | 23.754 / 23.795 / 23.797 | 0.2556 / 0.2533 / 0.2521 | 0.1758 / 0.1752 / 0.1749 | 67.93 / 68.01 / 68.16 |
+
+Gain from 1 to 4 passes, 95% cluster-bootstrap intervals:
+
+| Level | PSNR-Y | LPIPS | DISTS | MUSIQ |
+|---|---|---|---|---|
+| lv1 | +0.124 [+0.097, +0.153] | +0.0012 [+0.0004, +0.0018] | +0.0001 [−0.0002, +0.0005] | +0.04 [−0.04, +0.12] |
+| lv2 | +0.072 [+0.054, +0.092] | +0.0013 [+0.0007, +0.0020] | +0.0002 [−0.0003, +0.0007] | +0.07 [−0.02, +0.15] |
+| lv3 | +0.043 [+0.027, +0.060] | +0.0035 [+0.0020, +0.0055] | +0.0009 [+0.0002, +0.0017] | +0.24 [+0.11, +0.37] |
+| lv3 − lv2, paired | −0.029 [−0.054, −0.005] | +0.0021 [+0.0005, +0.0042] | +0.0007 [−0.0002, +0.0016] | +0.17 [+0.03, +0.32] |
+| lv3 − lv1, paired | −0.081 [−0.114, −0.050] | +0.0023 [+0.0007, +0.0044] | +0.0007 [−0.0000, +0.0016] | +0.20 [+0.06, +0.34] |
+
+Gain from 2 to 4 passes: PSNR-Y +0.025 / +0.011 / +0.002 (lv1 / lv2 / lv3); LPIPS +0.0003 / +0.0001 / +0.0012 [+0.0002, +0.0026]; MUSIQ +0.02 / +0.07 / +0.15.
+
+Decoded-pixel diagnostics (first run of `--pixel_diagnostics`; relative squared-error reduction per pass transition, pixels before the colour fix, mean ± standard error over 300 images):
+
+| Level | Region | 1→2 | 2→3 | 3→4 |
+|---|---|---|---|---|
+| lv1 | all | +2.30% ± 0.22 | +0.55% ± 0.09 | +0.10% ± 0.04 |
+| lv1 | text | +2.76% ± 0.37 | +0.86% ± 0.18 | +0.20% ± 0.07 |
+| lv1 | non-text | +2.29% ± 0.21 | +0.56% ± 0.08 | +0.08% ± 0.04 |
+| lv3 | all | +0.92% ± 0.17 | +0.17% ± 0.05 | −0.01% ± 0.03 |
+| lv3 | text | +1.62% ± 0.27 | +0.13% ± 0.11 | +0.05% ± 0.07 |
+| lv3 | non-text | +0.80% ± 0.15 | +0.14% ± 0.05 | −0.03% ± 0.03 |
+
+Text minus non-text at the second pass, paired per image: lv1 +0.47% ± 0.32; lv3 +0.83% ± 0.28. The feedback size and the update statistics barely change with the level (rho 0.264 / 0.268 / 0.278; first update r 0.176 / 0.187 / 0.199, alignment a 0.109 / 0.108 / 0.115).
+
+How the lv3 LPIPS gain is distributed: median +0.0021 and 5%-trimmed mean +0.0024 (lv2: +0.0010 and +0.0013); 68% of images improve; the ten largest gains carry half of the total. One crop, `sa_858602_crop_0`, goes from LPIPS 0.513 to 0.465 to 0.285 over 1 / 2 / 4 passes (PSNR-Y 24.90 to 25.45, MUSIQ 51.6 to 63.0); without it the mean gain is +0.0027, without the top three +0.0022. Its images were not saved (only the first 16 of a unit are).
+
+Reading [mine]:
+- **Fidelity and perception move in opposite directions with difficulty.** The PSNR gain from extra passes falls by two thirds from the lightest to the heaviest level; the LPIPS gain is unchanged from lv1 to lv2 and about doubles at lv3 for the typical image (2.7 times in the mean), and DISTS and MUSIQ move for the first time. The prediction written before the run (little growth with difficulty) holds for PSNR and fails for the perceptual metrics.
+- **Later passes matter perceptually only at the hardest level**, and there mostly in a few images; in pixel error they matter more at the easiest level. The 2→4 LPIPS gain at lv3 has median +0.0003.
+- **Text regions do gain more than the rest at the second pass on hard inputs** (1.6% against 0.8% of squared pixel error at lv3, three standard errors apart), which the latent statistic of 11.19 only hinted at. In decibels this is about 0.07 against 0.035.
+- **Pixel-space error reduction is about three times the latent figure** at lv1 (2.3% against 0.8%) and matches the PSNR gain (+0.10 dB), so the latent `G` understates what the loop does in the image; comparisons between arms that rest on latent `G` alone should be read with that in mind.
+- **Everything is still small.** The largest effect here is LPIPS −0.0035 on 0.2556 (1.4%) for about twice the compute. One seed, one 300-image subset.
+- **For the arbitrary-scale decision:** the check did not come out flat. On the brief's own measure (LPIPS) the gain rises at the hardest level and the pass-2-to-4 part appears there for the first time, which is the direction that experiment needs; on PSNR it goes the other way. This supports at most a 5,000-step go/no-go pilot with a perceptual primary readout, not the 20,000-step run. Undecided (user).
