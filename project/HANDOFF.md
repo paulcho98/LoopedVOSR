@@ -4,11 +4,11 @@ Read this file first, then `project/plan.md` sections 11.19–11.22 for the resu
 
 ---
 
-## State at Mon 2026-12-15 11:00 KST
+## State at Tue 2026-12-15 11:10 KST
 
 ### In one paragraph
 
-Set A (loss = pixel MSE + 2 × LPIPS-VGG on the one-step output, SA-Text, 5,000 updates, batch 32) is finished for all seven arms, and the best arm (`A_loop_rms`) has been extended to 15,000 updates. **Looping is a real but practically negligible effect at ×4.** The RMS-normalised hidden-state loop gains +0.072 dB PSNR [+0.054, +0.092] from 1 to 4 passes at step 15,000 (it was +0.037 dB at step 5,000), with LPIPS −0.0013, DISTS unchanged, about 85% of it at the second pass, and the growth slowing after step 10,000. Output (clean-latent) feedback trained end to end is inert; the plain unnormalised loop is harmful; gradient through two passes adds nothing; feedback trained alone on a frozen backbone gives a small perceptual gain (LPIPS −0.0016) that plateaus. All numbers are on the tracking subset (300 SA-Text lv2 images, one noise seed); the full decision protocol was not run (user: not worth it until something shows a meaningful change). No decision about next steps has been made.
+Set A (loss = pixel MSE + 2 × LPIPS-VGG on the one-step output, SA-Text, 5,000 updates, batch 32) is finished for all seven arms, and the best arm (`A_loop_rms`) has been extended to 15,000 updates. **Looping is a real but practically negligible effect at ×4.** The RMS-normalised hidden-state loop gains +0.072 dB PSNR [+0.054, +0.092] from 1 to 4 passes at step 15,000 (it was +0.037 dB at step 5,000), with LPIPS −0.0013, DISTS unchanged, about 85% of it at the second pass. Since step 5,000 the gain has risen steadily at about +0.0035 dB per 1,000 updates (it rose four to five times faster before step 5,000; an earlier version of this file said it slows after 10,000, which is true of the feedback size but not of the gain; plan 11.22). Output (clean-latent) feedback trained end to end is inert; the plain unnormalised loop is harmful; gradient through two passes adds nothing; feedback trained alone on a frozen backbone gives a small perceptual gain (LPIPS −0.0016) that plateaus. All numbers are on the tracking subset (300 SA-Text lv2 images, one noise seed); the full decision protocol was not run (user: not worth it until something shows a meaningful change). No decision about next steps has been made.
 
 ### What is running now (all ours, all evaluation, no training)
 
@@ -20,7 +20,7 @@ Set A (loss = pixel MSE + 2 × LPIPS-VGG on the one-step output, SA-Text, 5,000 
 
 All paths in this file below `/mnt/sdf/hyunbin/LoopedVOSR/` unless absolute. When the evaluations above finish, nothing of ours is on any GPU. Card 7 was used with the user's explicit permission ("if we have GPUs free use one"); the standing cap is 4 GPUs (rule 2).
 
-**Still to do from this session:** when the raw trend (6000–14000) finishes (step 15000 is complete, 1–16 passes), add the raw rows to plan 11.22 (they are marked as still being evaluated there). Step 15000 is already analysed (`eval/analysis/A_loop_rms_s15000_{ema,raw}.txt`, transitions 1-2, 2-4, 4-8, 1-4).
+**Still to do from this session:** when the raw trend (6000–14000) finishes (step 15000 is complete, 1–16 passes), add the raw rows to plan 11.22 (they are marked as still being evaluated there). The EMA trend is complete for every 1,000 steps and is in the 11.22 table (steps 7000, 9000, 11000, 13000 added 11:10). Step 15000 is already analysed (`eval/analysis/A_loop_rms_s15000_{ema,raw}.txt`, transitions 1-2, 2-4, 4-8, 1-4).
 
 ### Results so far (details in plan 11.19–11.22)
 
@@ -29,7 +29,7 @@ Gain from 1 to 4 passes on the same checkpoint, EMA weights, tracking subset, po
 | Run | Step | PSNR | LPIPS | DISTS | Note |
 |---|---|---|---|---|---|
 | `A_loop_rms` (hidden, RMS-normalised) | 5000 | +0.037 dB [+0.026, +0.050] | +0.0004 | −0.0003 | at 1 pass equals the control |
-| `A_loop_rms` | 15000 | +0.072 dB [+0.054, +0.092] | +0.0013 [+0.0007, +0.0020] | +0.0002 | 1→2 alone +0.061; 4→8 zero; growth slows after 10k |
+| `A_loop_rms` | 15000 | +0.072 dB [+0.054, +0.092] | +0.0013 [+0.0007, +0.0020] | +0.0002 | 1→2 alone +0.061; 4→8 zero; steady +0.0035 dB per 1,000 updates since 5k |
 | `A_loop_rms_bp2` (gradient through 2 passes) | 5000 | +0.031 dB | +0.0006 | −0.0002 | no better than last-pass gradient; first exit −0.023 dB vs control |
 | `A_loop_hq` (clean-latent feedback) | 5000 | +0.003 dB | −0.0002 | 0 | inert (feedback 2% of the anchor) |
 | `A_loop` (plain hidden) | 5000 | −0.017 dB | −0.0015 | −0.0026 | harmful; raw weights worsen with training |

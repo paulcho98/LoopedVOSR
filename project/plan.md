@@ -618,9 +618,13 @@ Gain from 1 to 4 passes, same checkpoint, EMA weights, 300 SA-Text lv2 images, s
 |---|---|---|---|---|---|---|
 | 5000 | 24.901 | 0.2004 | +0.037 | +0.0004 | −0.0003 | 0.160 |
 | 6000 | 24.902 | 0.1999 | +0.040 | +0.0006 | −0.0003 | 0.180 |
+| 7000 | 24.906 | 0.1996 | +0.042 | +0.0007 | −0.0003 | 0.195 |
 | 8000 | 24.905 | 0.1994 | +0.046 | +0.0010 | 0.0000 | 0.209 |
+| 9000 | 24.897 | 0.1991 | +0.050 | +0.0010 | +0.0002 | 0.220 |
 | 10000 | 24.898 | 0.1987 | +0.054 | +0.0010 | +0.0004 | 0.229 |
+| 11000 | 24.904 | 0.1975 | +0.056 | +0.0011 | +0.0001 | 0.238 |
 | 12000 | 24.899 | 0.1976 | +0.062 | +0.0011 | 0.0000 | 0.246 |
+| 13000 | 24.899 | 0.1977 | +0.060 | +0.0013 | 0.0000 | 0.254 |
 | 14000 | 24.913 | 0.1977 | +0.066 | +0.0017 | +0.0002 | 0.261 |
 | 15000 | 24.914 | 0.1975 | +0.072 | +0.0013 | +0.0002 | 0.268 |
 
@@ -630,7 +634,8 @@ Step 15000 with intervals (`eval/analysis/A_loop_rms_s15000_{ema,raw}.txt`):
 - The raw-weight trend for 6000–14000 was still being evaluated at the time of writing (`eval/A_loop_rms_step<N>_raw/`).
 
 Reading [mine]:
-- **Tripling the training doubled the recurrent gain**, from +0.037 to +0.072 dB. It grows roughly with the feedback size, and more slowly after step 10000.
+- **Tripling the training doubled the recurrent gain**, from +0.037 to +0.072 dB. From step 5000 on it rises at a steady rate of about +0.0035 dB per 1,000 updates (+0.017 over 5,000–10,000, +0.018 over 10,000–15,000), in proportion to the feedback size (gain / rho stays between 0.22 and 0.27).
+- **Correction (2026-12-15 11:10, after the odd-thousand steps were added):** this section first said the growth slows after step 10000. That holds for the feedback size (rho +0.069 over 5,000–10,000, +0.039 over 10,000–15,000), not for the PSNR gain. The slowdown is at step 5000: over 2,000–5,000 the gain rose about +0.016 dB per 1,000 updates, four to five times faster. Step 5000 is also the resume point; the log shows weights, optimizer, scheduler and EMA state restored and the learning rate is constant (2e-5), so only the data order changed there. Why the rate drops at that step is not established. At the present rate the 1→4 gain would reach +0.1 dB near step 23,000 (linear extrapolation, not measured).
 - **The gain is statistically clear and practically negligible.** It is 1–3% of what fine-tuning alone gives (+1.96 dB, LPIPS −0.054), DISTS does not move, and about 85% of it comes from the second pass.
 - **No total-gain comparison past 5,000:** the control was not extended. At step 5000 the recurrent gain and the gain over the control were nearly equal.
 - **Conclusion for loss set A at ×4 on SA-Text:** the loop is active but negligible. The decision rule of 11.4 would not be met; it was not formally evaluated with the full protocol (user: not worth it unless something shows a meaningful change).
