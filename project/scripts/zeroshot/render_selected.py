@@ -43,6 +43,11 @@ def load_units(units_root, family, scale, seed, ks, cf):
     out = {}
     for K in ks:
         man, rows = load_unit(unit_summary(units_root, family, scale, seed, K, cf))
+        got = {'K': man['K'], 'seed': man['seed'], 'color_fix': man['color_fix'], 'family': man['family'],
+               'scale_id': man['scale_id']}
+        want = {'K': K, 'seed': seed, 'color_fix': cf, 'family': family, 'scale_id': scale}
+        if got != want:   # a valid unit in the wrong slot (R1 ZS-05)
+            raise SystemExit(f'unit in the K={K} slot of {family}/{scale} is {got}, expected {want}')
         out[K] = (man, {r['pair_id']: r for r in rows})
     ident = {k: {json.dumps(out[K][0][k]) for K in ks} for k in
              ('weights_sha256', 'args_json_sha256', 'weights_kind', 'readout_step', 'protocol_fingerprint',
@@ -176,7 +181,11 @@ def run(a, adapter=None, metrics=None):
     if evaluator_code_sha256() != man['evaluator_code_sha256'] and not a.allow_code_change:
         raise SystemExit('the evaluator code changed since the units were written (pass --allow_code_change to render anyway)')
     sel, gains = select(units, ks, a.pair_ids or (), a.top_gains, a.top_losses)
-    by_id = {p['pair_id']: p for p in protocol['pairs'] if p['family'] == a.family and p['scale_id'] == a.scale}
+    cell = [p for p in protocol['pairs'] if p['family'] == a.family and p['scale_id'] == a.scale]
+    from asr.eval_asr import pairs_sha256
+    if not cell or pairs_sha256(cell) != man['pairs_sha256']:
+        raise SystemExit(f'the units\' pair digest is not that of protocol cell {a.family}/{a.scale}')
+    by_id = {p['pair_id']: p for p in cell}
     pairs = [by_id[pid] for pid in sel]
     if adapter is None:
         from asr.provenance import file_sha256
@@ -247,7 +256,7 @@ def self_test(keep=False):
     base = tempfile.mkdtemp(prefix='render_selftest_', dir=os.environ.get('TMPDIR'))
     info = {'weights_sha256': 'a' * 64, 'args_json_sha256': 'b' * 64, 'weights_kind': 'ema', 'readout_step': 15000}
     evaluate(protocol, Stub(), stub_metrics, os.path.join(base, 'eval'), 'tag', [0], [1, 2, 4], ['adain'], info,
-             lambda s: ['lpips', 'psnr_y'], 2, ['bicubic'], ['x8'])
+             lambda s: ['lpips', 'psnr_y'], 2, ['bicubic'], ['x4', 'x8'])
     a = argparse.Namespace(manifest=proto_path, units=os.path.join(base, 'eval', 'tag', 'controlled'), family='bicubic',
                            scale='x8', seed=0, K=[1, 2, 4], color_fix='adain', pair_ids=None, top_gains=1, top_losses=1,
                            allow_code_change=False, batch_size=2, out_dir=os.path.join(base, 'render'), tile=512, tol=0.0)
@@ -261,6 +270,27 @@ def self_test(keep=False):
         assert sheet.size[0] == 512 * 5, sheet.size
     k4 = np.asarray(Image.open(os.path.join(d, 'K4.png')))
     assert k4.shape == (1024, 1024, 3)
+    # misplaced units must be refused (ZS-05): the K=4 unit in the K=2 slot, then the x4 unit in the x8 slot
+    udir = os.path.join(a.units, 'bicubic')
+
+    def misplace(src, dst):
+        saved = {}
+        for ext in ('.jsonl', '.summary.json'):
+            with open(dst + ext) as f:
+                saved[ext] = f.read()
+            with open(src + ext) as f, open(dst + ext, 'w') as g:
+                g.write(f.read())
+        try:
+            run(a, adapter=Stub(), metrics=stub_metrics)
+            raise AssertionError(f'a misplaced unit {src} -> {dst} was accepted')
+        except SystemExit as e:
+            print(f'  refused as expected: {e}')
+        for ext, text in saved.items():
+            with open(dst + ext, 'w') as g:
+                g.write(text)
+    misplace(os.path.join(udir, 'x8', 'seed0_K4_adain'), os.path.join(udir, 'x8', 'seed0_K2_adain'))
+    misplace(os.path.join(udir, 'x4', 'seed0_K1_adain'), os.path.join(udir, 'x8', 'seed0_K1_adain'))
+    run(a, adapter=Stub(), metrics=stub_metrics)   # restored: accepted again (re-renders into the same folder)
     if keep:
         print(f'outputs left in {base}')
     else:

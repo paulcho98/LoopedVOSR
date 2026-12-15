@@ -27,15 +27,36 @@ parity manifest `parity/satext_lv2_first100/protocol.json`, Part B benchmark alt
 ```
 PYTHONPATH=. TMPDIR=/mnt/sdf/hyunbin/LoopedVOSR/.tmp OMP_NUM_THREADS=4 /mnt/sde/hyunbin/LoopedVOSR/env/bin/python -m asr.eval_asr --manifest /mnt/sdf/hyunbin/LoopedVOSR/eval/zeroshot_scale/parity/satext_lv2_first100/protocol.json --ckpt /mnt/sdf/hyunbin/LoopedVOSR/runs/A_loop_rms/ldit_distill_bs032_sd2f8c4_size512_ps2_psr1_d1024_b28_h16_uw1.0_cfgs0.5-r0.1-wc0.05-0.25_ts0e1_edr3_tduni_typetxt_distrcgm --step 15000 --weights ema --n_loops 1 2 4 --seeds 0 --nr_extra_seed -1 --batch_size 8 --check_trace --out_dir /mnt/sdf/hyunbin/LoopedVOSR/eval/zeroshot_scale/eval/parity
 ```
-Then (CPU):
-```
-CUDA_VISIBLE_DEVICES= PYTHONPATH=. /mnt/sde/hyunbin/LoopedVOSR/env/bin/python /mnt/sde/hyunbin/LoopedVOSR/VOSR/project/scripts/zeroshot/parity_check.py --units /mnt/sdf/hyunbin/LoopedVOSR/eval/zeroshot_scale/eval/parity/A_loop_rms_step15000_ema/benchmark_satext_lv2 --out_json /mnt/sdf/hyunbin/LoopedVOSR/eval/zeroshot_scale/analysis/parity.json
-```
 `--batch_size 8` matters: the main units ran batch 8, so images 0..95 sit in identical batches (96..99 do
-not; reported separately). Expect `trace check {1: 0.0, 2: 0.0}` in the log and `PARITY EXACT`, or
-differences at float-rounding level if torch.compile picked other kernel configurations; anything beyond
-that (e.g. lpips > 1e-3, a shifted mean) stops the study. Rerun with `--tol 2e-3` to see the
-`WITHIN TOL` verdict.
+not; reported separately).
+Then the gate (CPU; refuses, exit 2, unless the unit folder holds exactly seed 0 / adain / K = 1, 2, 4 and
+nothing else, over exactly the first 100 main stems with matching noise indices, identical metric sets
+including psnr_y ssim_y lpips dists musiq, the same checkpoint, and main units of satext_lv2 x4):
+```
+CUDA_VISIBLE_DEVICES= PYTHONPATH=. TMPDIR=/mnt/sdf/hyunbin/LoopedVOSR/.tmp /mnt/sde/hyunbin/LoopedVOSR/env/bin/python /mnt/sde/hyunbin/LoopedVOSR/VOSR/project/scripts/zeroshot/parity_check.py --units /mnt/sdf/hyunbin/LoopedVOSR/eval/zeroshot_scale/eval/parity/A_loop_rms_step15000_ema/benchmark_satext_lv2 --reference_pair /mnt/sdf/hyunbin/LoopedVOSR/eval/A_loop_rms_step15000_ema/satext_lv3 /mnt/sdf/hyunbin/LoopedVOSR/eval/A_loop_rms_step15000_ema_img/satext_lv3 --out_json /mnt/sdf/hyunbin/LoopedVOSR/eval/zeroshot_scale/analysis/parity_r2.json
+```
+Criterion: empirical acceptance margins. `--reference_pair` measures, per metric, the largest per-image
+difference between two main-evaluator runs on identical inputs (satext_lv3, 300 images, K = 1, 2, 4; same
+checkpoint and pair list; note run A used `--diagnostics` at K = 2, 4, i.e. another sampling path, and lv3 is
+not the compared set). Per-image tolerance = 2 x that maximum; mean tolerance (per metric and K,
+|mean ASR - mean main|) = 0.1 x the per-image tolerance; the factor 2 and the fraction 0.1 are heuristic.
+Verdicts: `PARITY EXACT`, `PARITY WITHIN REPRODUCIBILITY` (= within these margins), `PARITY FAIL` (exit 1);
+structural problems are `PARITY REFUSED` (exit 2). `--tol METRIC=VALUE` overrides a per-image tolerance. The
+verdict does not demonstrate that the ASR-vs-main difference equals the main evaluator's reproducibility
+(the largest lpips mean discrepancy ASR-vs-main is 3.48x the reference pair's mean discrepancy), nor
+explain why outputs are not bit-exact.
+CPU self-test of the gate: `... parity_check.py --self_test`.
+
+**Outcome (run 15 Dec 2026):** `trace check {1: 0.0, 2: 0.0}`; not bit-exact (0-3 of 100 images equal per
+metric), `PARITY WITHIN REPRODUCIBILITY`. ASR-vs-main per-image max over K vs main-vs-main max (ratio):
+psnr_y 5.57e-3 vs 3.72e-3 (1.50), ssim_y 1.14e-4 vs 1.04e-4 (1.10), lpips 1.46e-4 vs 1.23e-4 (1.19),
+dists 2.36e-4 vs 2.54e-4 (0.93), musiq 3.25e-2 vs 4.82e-2 (0.67); largest |mean diff| psnr_y 5.8e-5 dB,
+lpips 5.0e-6, dists 9.0e-6, musiq 1.2e-3 (all below 0.1 x tolerance). The psnr maxima come from the 4 images
+(96..99) whose batch composition differs (batch-aligned images: psnr_y <= 7.5e-4). Independent check by the
+Gate-2 reviewer (round 2): the largest discrepancy ASR-vs-main in MEAN GAINS across the K contrasts is
+5.5e-6 lpips, 7.1e-5 dB psnr_y, 0.0022 musiq, about 0.2-1.1% of the effect sizes this study reports.
+JSON: `analysis/parity_r2.json` (final gate code); `analysis/parity_r1.json` (round-1 code, same numbers) and
+`analysis/parity.json` (the first single-tolerance output) are kept.
 
 ## (ii) Core grid: x4, x8, x16, both families, three protocols: 54 units (18 per protocol)
 

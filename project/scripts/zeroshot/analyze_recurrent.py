@@ -232,6 +232,9 @@ def analyze(sets_spec, seed=0, exits=(1, 2, 4), metrics=DEFAULT_METRICS, n_boot=
         for cell in st['complete']:
             table, use = cell_table(st, cell, exits, metrics)
             tables[cell] = (table, use)
+        for x in st['missing']:   # incomplete cell: its available exits must still pass every check (R1 ZS-03)
+            fam, sid = x['cell'].split('/', 1)
+            cell_table(st, (fam, sid), [K for K in exits if K not in x['missing_K']], metrics)
         idx_cache = {}
         for cell, (table, use) in tables.items():
             sources = sorted({k[0] for k in table})
@@ -317,9 +320,10 @@ def fmt_table(res):
 
 # ----------------------------------------------------------------------------- self-test
 
-def _write_unit(root, protocol, fam, sid, seed, K, rows_vals, weight_info, metrics, batch_size=8):
+def _write_unit(root, protocol, fam, sid, seed, K, rows_vals, weight_info, metrics, batch_size=8, shuffle=False):
     """A finished unit exactly as asr.eval_asr.evaluate publishes it (manifest from unit_manifest, rows in
-    run_unit's format, JSONL SHA-256 in the summary)."""
+    run_unit's format, JSONL SHA-256 in the summary). shuffle: rows in a (K, scale)-dependent order (rotated by
+    an amount depending on K, reversed at x8), so positional pairing across units would mismatch crops."""
     from asr.eval_asr import unit_manifest, unit_paths, _norm, _sha256_bytes
     pairs = [p for p in protocol['pairs'] if p['family'] == fam and p['scale_id'] == sid]
     man = _norm(unit_manifest(protocol, fam, sid, pairs, seed, K, 'adain', metrics, weight_info, batch_size,
@@ -330,6 +334,11 @@ def _write_unit(root, protocol, fam, sid, seed, K, rows_vals, weight_info, metri
                                'hr_hw', 'lr_sha256', 'hr_sha256')}
         r.update(seed=seed, K=K, canvas_hw=[512, 512], **rows_vals(p, K))
         rows.append(r)
+    if shuffle and rows:
+        r0 = {1: 1, 2: 2, 4: 3}.get(K, K) % len(rows)
+        rows = rows[r0:] + rows[:r0]
+        if sid == 'x8':
+            rows = rows[::-1]
     d, jl, sm = unit_paths(root, 'tag', protocol['protocol'], fam, sid, seed, K, 'adain')
     os.makedirs(d, exist_ok=True)
     text = ''.join(json.dumps(r) + '\n' for r in rows)
@@ -376,13 +385,17 @@ def self_test(n_boot=2000):
     proto = finalize({'kind': 'asr_eval_protocol', 'protocol_version': PROTOCOL_VERSION, 'protocol': 'controlled',
                       'stream_version': S.STREAM_VERSION, 'generator': {'precomputed': True, 'note': 'self-test'},
                       'pairs': pairs, 'missing': []})
-    # known values. psnr_y(K) = 20 + g_crop * step(K) (+0.5*step at x8), step(1,2,4) = (0, 1, 2);
-    # lpips(K) = 0.30 - 0.01 * step(K) for every crop (lower is better: gains must come out POSITIVE)
+    # known values. psnr_y(K) = 20 + (g_crop + e_crop at x8) * step(K), step(1,2,4) = (0, 1, 2);
+    # lpips(K) = 0.30 - 0.01 * step(K) for every crop (lower is better: gains must come out POSITIVE).
+    # Rows are written in a different order in every unit (shuffle=True): only pairing by identity gives these.
     g = {'sA_c0': 1.0, 'sA_c1': 3.0, 'sB_c0': 4.0, 'sC_c0': -1.0}
+    ext = {'sA_c0': 0.5, 'sA_c1': 1.0, 'sB_c0': -0.5, 'sC_c0': 2.0}
     step = {1: 0, 2: 1, 4: 2}
+    import functools
+    _wu = functools.partial(_write_unit, shuffle=True)
 
     def vals(p, K):
-        extra = 0.5 if p['scale_id'] == 'x8' else 0.0
+        extra = ext[p['crop_id']] if p['scale_id'] == 'x8' else 0.0
         return {'psnr_y': 20.0 + (g[p['crop_id']] + extra) * step[K], 'lpips': 0.30 - 0.01 * step[K],
                 'dists': 0.20 + 0.02 * step[K]}
     wi = {'weights_sha256': 'a' * 64, 'args_json_sha256': 'b' * 64, 'weights_kind': 'ema', 'readout_step': 15000}
@@ -398,7 +411,7 @@ def self_test(n_boot=2000):
                 for K in (1, 2, 4):
                     if (fam, sid, K) == ('complex', 'x8', 4):
                         continue   # partial grid: complex/x8 lacks K=4
-                    _write_unit(root, proto, fam, sid, 0, K, vals, wi, metrics)
+                    _wu(root, proto, fam, sid, 0, K, vals, wi, metrics)
         uroot = os.path.join(root, 'tag', 'controlled')
         res = analyze([('syn', uroot, ppath)], n_boot=n_boot)
         st = res['sets']['syn']
@@ -417,52 +430,69 @@ def self_test(n_boot=2000):
         assert abs(c['dists']['2->4']['mean'] + 0.02) < 1e-9 and c['dists']['2->4']['share_improve'] == 0.0
         raw = st['cells']['bicubic/x4']['raw_means']
         assert abs(raw['lpips']['1'] - 0.30) < 1e-12 and abs(raw['lpips']['4'] - 0.28) < 1e-12   # raw, unsigned
-        # interaction x8 - x4: +0.5 per step in psnr_y for every crop, 0 for lpips
+        # interaction x8 - x4: e_crop per step in psnr_y (crop-dependent), 0 for lpips. Per crop 1->2: 0.5, 1, -0.5, 2
+        # -> source-weighted (0.75 - 0.5 + 2) / 3 = 0.75, median 0.75, share 0.75; 1->4 doubles
         it = st['interactions']['bicubic/x8-x4']
-        assert abs(it['psnr_y']['1->2']['mean'] - 0.5) < 1e-9 and abs(it['psnr_y']['1->4']['mean'] - 1.0) < 1e-9
+        assert abs(it['psnr_y']['1->2']['mean'] - 0.75) < 1e-9 and abs(it['psnr_y']['1->4']['mean'] - 1.5) < 1e-9
+        assert abs(it['psnr_y']['1->2']['median_crop'] - 0.75) < 1e-9 and abs(it['psnr_y']['1->4']['median_crop'] - 1.5) < 1e-9
+        assert abs(it['psnr_y']['1->4']['share_improve'] - 0.75) < 1e-12
         assert abs(it['lpips']['1->4']['mean']) < 1e-12
+        # the fixtures really are in different row orders (K and scale)
+        def order(fam, sid, K):
+            with open(os.path.join(uroot, fam, sid, f'seed0_K{K}_adain.jsonl')) as f:
+                return [json.loads(l)['crop_id'] for l in f if l.strip()]
+        assert len({tuple(order('bicubic', sd, K)) for sd in ('x4', 'x8') for K in (1, 2, 4)}) == 6
         # partial grid: complex/x8 missing K=4, complex/x4 analysed, no complex interaction
         assert st['missing'] == [{'cell': 'complex/x8', 'missing_K': [4]}], st['missing']
         assert st['not_evaluated'] == [], st['not_evaluated']
         assert 'complex/x4' in st['cells'] and 'complex/x8' not in st['cells']
         assert 'complex/x8-x4' not in st['interactions']
         fmt_table(res)
+        # refusal 0 (ZS-03): an incomplete cell whose available exits have different pair sets
+        short0 = dict(proto, pairs=[p for p in proto['pairs'] if p['crop_id'] != 'sC_c0'])
+        _wu(root, short0, 'complex', 'x8', 0, 2, vals, wi, metrics)
+        try:
+            analyze([('syn', uroot, ppath)], n_boot=50)
+            raise AssertionError('an incomplete cell with differing pair sets was accepted')
+        except AnalysisError as ex:
+            assert 'pair' in str(ex), ex
+        _wu(root, proto, 'complex', 'x8', 0, 2, vals, wi, metrics)
         # refusal 1: another checkpoint identity in one unit
-        _write_unit(root, proto, 'complex', 'x8', 0, 4, vals, dict(wi, weights_sha256='d' * 64), metrics)
+        _wu(root, proto, 'complex', 'x8', 0, 4, vals, dict(wi, weights_sha256='d' * 64), metrics)
         try:
             analyze([('syn', uroot, ppath)], n_boot=50)
             raise AssertionError('a unit of another checkpoint was accepted')
         except AnalysisError as e:
             assert 'weights_sha256' in str(e), e
-        _write_unit(root, proto, 'complex', 'x8', 0, 4, vals, dict(wi, readout_step=10000), metrics)
+        _wu(root, proto, 'complex', 'x8', 0, 4, vals, dict(wi, readout_step=10000), metrics)
         try:
             analyze([('syn', uroot, ppath)], n_boot=50)
             raise AssertionError('a unit of another readout step was accepted')
         except AnalysisError as e:
             assert 'readout_step' in str(e), e
-        _write_unit(root, proto, 'complex', 'x8', 0, 4, vals, wi, metrics)      # repaired
+        _wu(root, proto, 'complex', 'x8', 0, 4, vals, wi, metrics)      # repaired
         analyze([('syn', uroot, ppath)], n_boot=50)
         # refusal 2: pair set differs across K (a K=2 unit over a one-crop-short subset of the protocol cell)
         short = dict(proto, pairs=[p for p in proto['pairs'] if p['crop_id'] != 'sC_c0'])
-        _write_unit(root, short, 'bicubic', 'x4', 0, 2, vals, wi, metrics)
+        _wu(root, short, 'bicubic', 'x4', 0, 2, vals, wi, metrics)
         try:
             analyze([('syn', uroot, ppath)], n_boot=50)
             raise AssertionError('a unit with another pair set was accepted')
         except AnalysisError as e:
             assert 'pair' in str(e), e
-        _write_unit(root, proto, 'bicubic', 'x4', 0, 2, vals, wi, metrics)
+        _wu(root, proto, 'bicubic', 'x4', 0, 2, vals, wi, metrics)
         # refusal 3: a row whose identity differs from the protocol (noise index changed)
         bad = json.loads(json.dumps(proto))
         for p in bad['pairs']:
             if p['crop_id'] == 'sB_c0':
                 p['noise_index'] = 99
-        _write_unit(root, bad, 'bicubic', 'x8', 0, 1, vals, wi, metrics)
+        _wu(root, bad, 'bicubic', 'x8', 0, 1, vals, wi, metrics)
         try:
             analyze([('syn', uroot, ppath)], n_boot=50)
             raise AssertionError('a row with another identity was accepted')
         except AnalysisError as e:
             assert 'not that protocol pair' in str(e), e
-        _write_unit(root, proto, 'bicubic', 'x8', 0, 1, vals, wi, metrics)
+        _wu(root, proto, 'bicubic', 'x8', 0, 1, vals, wi, metrics)
         # refusal 4: damaged unit (JSONL edited after publication)
         d = os.path.join(uroot, 'bicubic', 'x8')
         jl = os.path.join(d, 'seed0_K2_adain.jsonl')
@@ -473,7 +503,7 @@ def self_test(n_boot=2000):
             raise AssertionError('a damaged unit was accepted')
         except AnalysisError as e:
             assert 'SHA-256' in str(e), e
-        _write_unit(root, proto, 'bicubic', 'x8', 0, 2, vals, wi, metrics)
+        _wu(root, proto, 'bicubic', 'x8', 0, 2, vals, wi, metrics)
         final = analyze([('syn', uroot, ppath)], n_boot=n_boot)
         assert 'complex/x8' in final['sets']['syn']['cells'] and not final['sets']['syn']['missing']
         print(fmt_table(final))
