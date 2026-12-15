@@ -4,7 +4,7 @@ Read this file first, then `project/plan.md` sections 11.19–11.22 for the resu
 
 ---
 
-## State at Tue 2026-12-15 11:10 KST
+## State at Tue 2026-12-15 11:05 KST
 
 ### In one paragraph
 
@@ -20,7 +20,7 @@ Set A (loss = pixel MSE + 2 × LPIPS-VGG on the one-step output, SA-Text, 5,000 
 
 All paths in this file below `/mnt/sdf/hyunbin/LoopedVOSR/` unless absolute. When the evaluations above finish, nothing of ours is on any GPU. Card 7 was used with the user's explicit permission ("if we have GPUs free use one"); the standing cap is 4 GPUs (rule 2).
 
-**Still to do from this session:** when the raw trend (6000–14000) finishes (step 15000 is complete, 1–16 passes), add the raw rows to plan 11.22 (they are marked as still being evaluated there). The EMA trend is complete for every 1,000 steps and is in the 11.22 table (steps 7000, 9000, 11000, 13000 added 11:10). Step 15000 is already analysed (`eval/analysis/A_loop_rms_s15000_{ema,raw}.txt`, transitions 1-2, 2-4, 4-8, 1-4).
+**Still to do from this session:** when the raw trend (6000–14000) finishes (step 15000 is complete, 1–16 passes), add the raw rows to plan 11.22 (they are marked as still being evaluated there). The EMA trend is complete for every 1,000 steps and is in the 11.22 table (steps 7000, 9000, 11000, 13000 added 11:00). Step 15000 is already analysed (`eval/analysis/A_loop_rms_s15000_{ema,raw}.txt`, transitions 1-2, 2-4, 4-8, 1-4).
 
 ### Results so far (details in plan 11.19–11.22)
 
@@ -66,7 +66,7 @@ Isolated clone `asr_prep/asr_20261214_opus`, branch `asr-prep`, base `a6382bb`, 
    - **Cap: 4 GPUs in total, GPUs 2–5** (user, relayed by the `pix` session, 2026-12-14 08:45; never lifted for training). The user allowed more cards for evaluation twice (all eight on 2026-12-14 evening; one extra card on 2026-12-15). Treat each such permission as one-off.
    - **Four cards per training run** (user, confirmed twice).
    - **Preemption:** if a process that is not ours appears on a card we hold, our job there is killed at once (never theirs) and **never restaged**. `project/scripts/yield_watch.sh` does this automatically and must be running before any GPU job; the pilot scripts refuse to start without its fresh heartbeat (`logs/yield_watch.heartbeat`). Start every GPU job through a pilot script so it carries the `LOOPEDVOSR_JOB=1` marker. Restart the watcher with `setsid nohup /mnt/sde/hyunbin/LoopedVOSR/VOSR/project/scripts/yield_watch.sh > /dev/null 2>&1 &`.
-   - Other sessions of the user (`pix`, `FlashVSR latency baseline setup`) announce their use of cards 6–7 and 0–1; acknowledge, stay off those cards.
+   - Other sessions of the user (`pix`, `FlashVSR latency baseline setup`, `vsr`) announce their use of cards 6–7 and 0–1; acknowledge, stay off those cards. `vsr` (VSR backbone pilot, `/mnt/sdf/hyunbin/vsr_baselines`) asked on 2026-12-15 11:00 whether card 6 was free for a 15-minute inference; answered that we hold and plan nothing there, that `yield_watch.sh` only ever kills our own job on a card we hold, and that a third session's job (`dev.py`, cards 0, 1, 6) had just started on it. Card 6 is not ours to grant.
 3. **Disk:** `/mnt/sde` (nearly full, lipforcing asked us to add nothing there): code and small logs only; LoopedVOSR uses 21 GB there. All outputs, temp files and run-time logs go to `/mnt/sdf/hyunbin/LoopedVOSR/` (`TMPDIR=/mnt/sdf/hyunbin/LoopedVOSR/.tmp`). Host RAM under about 100 GB.
 4. **Checkpoints:** save every 500 steps; only the latest complete checkpoint keeps its optimizer/resume state; older non-1000 ones are deleted; older 1000-step ones keep `clean_weights/` only. `prune_ckpts.sh watch` does this, pre-approved. Evaluate only 1000-step checkpoints.
 5. **Deleting:** recursive `rm` is blocked; delete by explicit file name and `rmdir`, after listing; ask first for anything not covered by rule 4.
