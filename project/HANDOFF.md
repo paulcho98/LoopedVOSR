@@ -14,14 +14,13 @@ Set A (loss = pixel MSE + 2 × LPIPS-VGG on the one-step output, SA-Text, 5,000 
 
 | Job | Cards | Ends about | Output |
 |---|---|---|---|
-| `A_loop_rms` step 15000, 16-pass unit only (1–8 passes done and analysed) | 3, 5 | 11:15 | `eval/A_loop_rms_step15000_{ema,raw}/` |
 | `A_loop_rms` raw-weight trend 6000–14000, 1/2/4 passes (`track_wave.sh`, queue `logs/track/queue_1215_091955.txt`) | 2, 4, 7 | 11:45 | `eval/A_loop_rms_step<N>_raw/` |
 | `yield_watch.sh` (CPU) | — | keeps running | `logs/yield_events.log` (never fired) |
 | `prune_ckpts.sh watch 120` (CPU, PID 1074216) | — | keeps running | `logs/prune.log` |
 
 All paths in this file below `/mnt/sdf/hyunbin/LoopedVOSR/` unless absolute. When the evaluations above finish, nothing of ours is on any GPU. Card 7 was used with the user's explicit permission ("if we have GPUs free use one"); the standing cap is 4 GPUs (rule 2).
 
-**Still to do from this session:** when the raw trend (6000–14000) and the 16-pass units of step 15000 finish, add the raw rows to plan 11.22 (they are marked as still being evaluated there). Step 15000 is already analysed (`eval/analysis/A_loop_rms_s15000_{ema,raw}.txt`, transitions 1-2, 2-4, 4-8, 1-4).
+**Still to do from this session:** when the raw trend (6000–14000) finishes (step 15000 is complete, 1–16 passes), add the raw rows to plan 11.22 (they are marked as still being evaluated there). Step 15000 is already analysed (`eval/analysis/A_loop_rms_s15000_{ema,raw}.txt`, transitions 1-2, 2-4, 4-8, 1-4).
 
 ### Results so far (details in plan 11.19–11.22)
 
