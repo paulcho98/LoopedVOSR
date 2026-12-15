@@ -4,7 +4,7 @@ Read this file first, then `project/plan.md` sections 11.19–11.22 for the resu
 
 ---
 
-## State at Tue 2026-12-15 11:19 KST
+## State at Tue 2026-12-15 11:30 KST
 
 ### In one paragraph
 
@@ -14,7 +14,8 @@ Set A (loss = pixel MSE + 2 × LPIPS-VGG on the one-step output, SA-Text, 5,000 
 
 | Job | Cards | Ends about | Output |
 |---|---|---|---|
-| `A_loop_rms` raw-weight trend, 1/2/4 passes: one worker left (GPU 4): 8000 done, 11000 running, then 9000, 7000 (queue `logs/track/queue_1215_091955.txt`) | 4 | 12:00 | `eval/A_loop_rms_step<N>_raw/` |
+| Sequence on **GPU 5 only** (user, 11:27: "we should run on gpu5 only"), started 11:28: `A_loop_rms` step 15000 EMA on SA-Text lv3, then lv1 (first 300 images, seed 0, 1/2/4 passes, diagnostics and pixel diagnostics), then raw 7000 (`logs/track/chain_gpu5_1215.sh`, progress in `logs/track/chain_gpu5_1215.out`) | 5 | 12:20 | `eval/A_loop_rms_step15000_ema/satext_lv{3,1}/`, `eval/A_loop_rms_step7000_raw/` |
+| `A_loop_rms` raw 9000 (last job of the GPU-4 worker; its queue is empty, raw 7000 was moved to the GPU-5 sequence) | 4 | 11:36 | `eval/A_loop_rms_step9000_raw/` |
 | `yield_watch.sh` (CPU) | — | keeps running | `logs/yield_events.log` |
 | `prune_ckpts.sh watch 120` (CPU, PID 1074216) | — | keeps running | `logs/prune.log` |
 
@@ -22,7 +23,7 @@ All paths in this file below `/mnt/sdf/hyunbin/LoopedVOSR/` unless absolute. Whe
 
 **Preemption, 2026-12-15 11:04:** another session's training (`dev.py`, from another Claude scratchpad) started on GPUs 2 and 7 while our raw-trend evaluations ran there; `yield_watch.sh` stopped our two jobs (raw 6000 and raw 13000, each left with 1 of 3 units) and never touched theirs. As the rule says, they are not restaged: the raw trend will lack 6000 and 13000 (EMA, the primary weights, is complete for every step). Raw 8000, 10000, 12000, 14000 and 15000 are complete. Source of those jobs (looked up read-only at the user's request, nothing touched): a Claude Code session of the machine's other user `jinlovespho` (config `/home/cvlab20/claude_pho_cfg`, project `/mnt/nvme1n1/jinlovespho/26_fall_class/Project3`, tmux `tfo`, started 10:39), running a course-project sweep (`/tmp/claude-1001/s/363133299109/scratchpad/dev.py`, short training runs: GPT-2 or GPT-2-medium fine-tuned on ELI5, then a vision-language model trained on 900 instruction examples with 100 held out; 5–25 GB, 1–4 minutes per run, 14 runs in three waves by 11:17) launched with `CUDA_VISIBLE_DEVICES=<n> nohup` on any card, including ones we hold. It is not in `ListAgents`, so it cannot be messaged; more waves are possible. The earlier `looped_sr` session (the one that wrote this file until 11:06) was stopped by the user; this session is the only writer now.
 
-**Approved but on hold (user, 2026-12-15 11:15):** one tracking-size check of `A_loop_rms` step 15000 EMA on SA-Text lv3 (first 300 images, seed 0, 1/2/4 passes, `--diagnostics --pixel_diagnostics 300`), approved for card 5, then "wait on the cards" before it was launched. Do not start it until the user says so. Command, from the VOSR folder (own session, so a yield kills only this job): `setsid nohup project/scripts/pilot/gpu_job.sh <card> /mnt/sdf/hyunbin/LoopedVOSR/logs/track/A_loop_rms_step15000_ema_lv3.log /mnt/sde/hyunbin/LoopedVOSR/env/bin/python eval_looped.py --ckpt <run dir of A_loop_rms> --step 15000 --weights ema --datasets satext_lv3 --seeds 0 --nr_extra_seed -1 --limit 300 --n_steps 1 --n_loops 1 2 4 --diagnostics --pixel_diagnostics 300 --color_fix adain --out_dir /mnt/sdf/hyunbin/LoopedVOSR/eval > /mnt/sdf/hyunbin/LoopedVOSR/logs/track/lv3_check.out 2>&1 &`. The pixel-diagnostics path has never run on a GPU; if it fails, rerun without that flag.
+**GPU allowance since 2026-12-15 11:27 (user): GPU 5 only.** New jobs go on card 5 and nowhere else until the user says otherwise; cards 6 and 7 are `vsr`'s. The difficulty check (does the second-pass gain grow as the input gets worse: lv1, lv2, lv3 on the same step-15000 checkpoint) was approved by the user and is the sequence in the table above. It is the evidence for the open decision on the arbitrary-scale experiment (open decision 3). The pixel-diagnostics path had never run on a GPU before; the sequence retries a level without it if it fails.
 
 **Still to do from this session:** when the raw trend (6000–14000) finishes (step 15000 is complete, 1–16 passes), add the raw rows to plan 11.22 (they are marked as still being evaluated there). The EMA trend is complete for every 1,000 steps and is in the 11.22 table (steps 7000, 9000, 11000, 13000 added 11:00). Step 15000 is already analysed (`eval/analysis/A_loop_rms_s15000_{ema,raw}.txt`, transitions 1-2, 2-4, 4-8, 1-4).
 
