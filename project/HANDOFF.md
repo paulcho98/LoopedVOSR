@@ -4,16 +4,17 @@ Read this file first, then `project/plan.md` sections 11.19–11.22 for the resu
 
 ---
 
-## State at Tue 2026-12-15 12:15 KST
+## State at Tue 2026-12-15 12:53 KST
 
 ### In one paragraph
 
 Set A (loss = pixel MSE + 2 × LPIPS-VGG on the one-step output, SA-Text, 5,000 updates, batch 32) is finished for all seven arms, and the best arm (`A_loop_rms`) has been extended to 15,000 updates. **Looping is a real but practically negligible effect at ×4.** The RMS-normalised hidden-state loop gains +0.072 dB PSNR [+0.054, +0.092] from 1 to 4 passes at step 15,000 (it was +0.037 dB at step 5,000), with LPIPS −0.0013, DISTS unchanged, about 85% of it at the second pass. Since step 5,000 the gain has risen steadily at about +0.0035 dB per 1,000 updates (it rose four to five times faster before step 5,000; an earlier version of this file said it slows after 10,000, which is true of the feedback size but not of the gain; plan 11.22). Output (clean-latent) feedback trained end to end is inert; the plain unnormalised loop is harmful; gradient through two passes adds nothing; feedback trained alone on a frozen backbone gives a small perceptual gain (LPIPS −0.0016) that plateaus. A check across degradation levels on the step-15,000 checkpoint (plan 11.23) shows the gain from extra passes moving in opposite directions as the input gets worse: PSNR +0.124 / +0.072 / +0.043 dB at lv1 / lv2 / lv3, LPIPS +0.0012 / +0.0013 / +0.0035, with DISTS and MUSIQ moving only at lv3; still small everywhere. All numbers are on tracking subsets (300 SA-Text images per level, one noise seed); the full decision protocol was not run (user: not worth it until something shows a meaningful change). No decision about next steps has been made.
 
-### What is running now (nothing of ours on any GPU since 12:07)
+### What is running now (one evaluation sequence on GPU 0)
 
 | Job | Cards | Ends about | Output |
 |---|---|---|---|
+| Sequence on **GPU 0 only** (user, 12:50: "on gpu 0"), started 12:52, `A_loop_rms` step 15000 EMA: (1) SA-Text lv3 again with all 300 outputs saved, tag `A_loop_rms_step15000_ema_img`, to look at the crops the loop changes most (one crop went from LPIPS 0.51 to 0.29 over four passes); (2) Real-Text, first 300 images (76 photographs, two cameras), 1/2/4 passes with diagnostics and pixel diagnostics. Script `logs/track/chain_gpu0_1215.sh`, progress in `logs/track/chain_gpu0_1215.out` | 0 | 13:25 | `eval/A_loop_rms_step15000_ema_img/satext_lv3/`, `eval/A_loop_rms_step15000_ema/realtext/` |
 | `yield_watch.sh` (CPU) | — | keeps running | `logs/yield_events.log` |
 | `prune_ckpts.sh watch 120` (CPU, PID 1074216) | — | keeps running | `logs/prune.log` |
 
@@ -21,7 +22,7 @@ All paths in this file below `/mnt/sdf/hyunbin/LoopedVOSR/` unless absolute. The
 
 **Preemption, 2026-12-15 11:04:** another session's training (`dev.py`, from another Claude scratchpad) started on GPUs 2 and 7 while our raw-trend evaluations ran there; `yield_watch.sh` stopped our two jobs (raw 6000 and raw 13000, each left with 1 of 3 units) and never touched theirs. As the rule says, they are not restaged: the raw trend will lack 6000 and 13000 (EMA, the primary weights, is complete for every step). Raw 8000, 10000, 12000, 14000 and 15000 are complete. Source of those jobs (looked up read-only at the user's request, nothing touched): a Claude Code session of the machine's other user `jinlovespho` (config `/home/cvlab20/claude_pho_cfg`, project `/mnt/nvme1n1/jinlovespho/26_fall_class/Project3`, tmux `tfo`, started 10:39), running a course-project sweep (`/tmp/claude-1001/s/363133299109/scratchpad/dev.py`, short training runs: GPT-2 or GPT-2-medium fine-tuned on ELI5, then a vision-language model trained on 900 instruction examples with 100 held out; 5–25 GB, 1–4 minutes per run, 14 runs in three waves by 11:17) launched with `CUDA_VISIBLE_DEVICES=<n> nohup` on any card, including ones we hold. It is not in `ListAgents`, so it cannot be messaged; more waves are possible. The earlier `looped_sr` session (the one that wrote this file until 11:06) was stopped by the user; this session is the only writer now.
 
-**GPU allowance since 2026-12-15 11:27 (user): GPU 5 only.** New jobs go on card 5 and nowhere else until the user says otherwise; cards 6 and 7 are `vsr`'s. The difficulty check (does the gain from extra passes grow as the input gets worse: lv1, lv2, lv3 on the same step-15000 checkpoint) was approved by the user, ran on card 5 from 11:28 to 11:56 (`logs/track/chain_gpu5_1215.sh`) and is written up in plan 11.23. It is the evidence for the open decision on the arbitrary-scale experiment (open decision 3). `--pixel_diagnostics 300` ran on a GPU for the first time there and worked.
+**GPU allowance (user): GPU 5 only since 2026-12-15 11:27; at 12:50 the user named GPU 0 for the two follow-up checks in the table above.** Treat each as a one-off: a new job goes only on the card the user last named for it; cards 6 and 7 are `vsr`'s. The difficulty check (does the gain from extra passes grow as the input gets worse: lv1, lv2, lv3 on the same step-15000 checkpoint) was approved by the user, ran on card 5 from 11:28 to 11:56 (`logs/track/chain_gpu5_1215.sh`) and is written up in plan 11.23. It is the evidence for the open decision on the arbitrary-scale experiment (open decision 3). `--pixel_diagnostics 300` ran on a GPU for the first time there and worked.
 
 **Still to do from this session:** nothing. The raw-weight trend is in plan 11.22 (6000 and 13000 missing, preempted); the EMA trend is complete for every 1,000 steps.
 
