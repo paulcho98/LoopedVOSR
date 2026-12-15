@@ -702,3 +702,38 @@ Reading [mine]:
 - **Pixel-space error reduction is about three times the latent figure** at lv1 (2.3% against 0.8%) and matches the PSNR gain (+0.10 dB), so the latent `G` understates what the loop does in the image; comparisons between arms that rest on latent `G` alone should be read with that in mind.
 - **Everything is still small.** The largest effect here is LPIPS −0.0035 on 0.2556 (1.4%) for about twice the compute. One seed, one 300-image subset.
 - **For the arbitrary-scale decision:** the check did not come out flat. On the brief's own measure (LPIPS) the gain rises at the hardest level and the pass-2-to-4 part appears there for the first time, which is the direction that experiment needs; on PSNR it goes the other way. This supports at most a 5,000-step go/no-go pilot with a perceptual primary readout, not the 20,000-step run. Undecided (user).
+
+### 11.24 Two follow-up checks on the step-15000 checkpoint: what changes at lv3, and Real-Text (2026-12-15 13:16)
+
+Both on GPU 0 at the user's direction, 12:52 to 13:16, no preemption (`logs/track/chain_gpu0_1215.sh`). Same checkpoint and settings as 11.23 (EMA, seed 0, one step, adain, 1/2/4 passes).
+
+**1. SA-Text lv3 again with all 300 outputs saved** (tag `A_loop_rms_step15000_ema_img`; no diagnostics). The rerun reproduces 11.23 per image to within 0.00012 LPIPS and 0.004 dB. Side-by-side sheets (input, 1, 2, 4 passes, ground truth) of the five largest LPIPS gains and the four largest losses: `eval/analysis/figs/lv3_s15000_{top1_gain_full,top5_gains,top4_losses}.png`.
+
+- The largest gains are texture and repeated structure appearing. `sa_858602_crop_0` (LPIPS 0.513 / 0.465 / 0.285): after one and two passes the building facade is a smeared, streaky surface; after four it is a regular window grid, close to the ground truth. `sa_838655_crop_0` (0.408 / 0.327 / 0.307): wood grain appears at the second pass. `sa_862341_crop_1` (0.184 / 0.145 / 0.129): the grid of a glass facade becomes sharper and more regular.
+- Characters are not corrected. The sign in the first crop reads "PLAD7" after one pass and "PLAEZ" after four (ground truth "PLATZ"); wrong letters in the other crops ("NINTANDO", the Boots and Nike logos) are the same at every pass count. The larger pixel gain in text regions (11.23) is sharper strokes, not right characters. OCR is unlikely to move; it was not run.
+- Gains and losses are lopsided: the three largest gains are 0.228, 0.102 and 0.056 LPIPS, the largest loss 0.029, and the loss cases show no visible difference between pass counts.
+
+**2. Real-Text, first 300 images** (default tag; `--diagnostics --pixel_diagnostics 300`; analysis `eval/analysis/A_loop_rms_s15000_ema_realtext.{txt,json}`). The first 300 crops in name order come from 76 photographs taken with two of the set's cameras, so the sample is narrower than an SA-Text level and the bootstrap has 76 clusters.
+
+| Passes | PSNR-Y | LPIPS | DISTS | MUSIQ |
+|---|---|---|---|---|
+| 1 | 27.724 | 0.2411 | 0.2010 | 53.99 |
+| 2 | 27.673 | 0.2374 | 0.2001 | 53.78 |
+| 4 | 27.654 | 0.2381 | 0.2009 | 53.67 |
+
+Paired gains (positive = better): 1→2 PSNR −0.051 [−0.078, −0.024], LPIPS +0.0036 [+0.0014, +0.0056], DISTS +0.0009 [−0.0001, +0.0016]; 2→4 PSNR −0.019 [−0.031, −0.008], LPIPS −0.0007 [−0.0015, +0.0001], DISTS −0.0008 [−0.0012, −0.0004]; 1→4 PSNR −0.070 [−0.106, −0.036], LPIPS +0.0030 [+0.0006, +0.0053], DISTS +0.0001, MUSIQ −0.32 [−0.64, +0.04]. 67% of images improve in LPIPS at the second pass (median +0.0022). The update is as large as on SA-Text (r 0.191, rho 0.268) but less aligned with the error (a 0.068 against 0.11), so the squared pixel error rises by 1.1% ± 0.3 at the second pass, in text and non-text regions alike.
+
+Gain from 1 to 4 passes across the four sets, same checkpoint:
+
+| Set | PSNR-Y | LPIPS | Best pass count for LPIPS |
+|---|---|---|---|
+| SA-Text lv1 | +0.124 | +0.0012 | 4 |
+| SA-Text lv2 | +0.072 | +0.0013 | 4 |
+| SA-Text lv3 | +0.043 | +0.0035 | 4 |
+| Real-Text (subset) | −0.070 | +0.0030 (+0.0036 at 2 passes) | 2 |
+
+Reading [mine]:
+- **What the loop adds is texture.** On easy synthetic inputs that lowers pixel error; on hard synthetic inputs it raises perceptual scores with PSNR nearly flat; on real photographs, which the fine-tuning data does not match, it raises LPIPS at a small cost in PSNR, and passes 3 and 4 take part of it back.
+- **The one case of structure emerging over later passes** (the facade at lv3) is the behaviour the project set out to find. It is three clear images in 300 and does not appear in the Real-Text aggregate.
+- **The decision rule of 11.4 would still not be met**: DISTS does not improve on three of four sets and PSNR is down on Real-Text.
+- **For the arbitrary-scale decision:** the perceptual gain is present on all four sets and larger where the input is worse or unfamiliar, which is the direction that experiment needs; its late-pass readout is supported only by the lv3 tail. Undecided (user).
