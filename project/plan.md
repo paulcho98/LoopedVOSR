@@ -631,7 +631,22 @@ Gain from 1 to 4 passes, same checkpoint, EMA weights, 300 SA-Text lv2 images, s
 Step 15000 with intervals (`eval/analysis/A_loop_rms_s15000_{ema,raw}.txt`):
 - EMA: 1→2 PSNR +0.061 [+0.048, +0.076]; 1→4 PSNR +0.072 [+0.054, +0.092], LPIPS +0.0013 [+0.0007, +0.0020], DISTS +0.0002 [−0.0003, +0.0007], MUSIQ +0.07 (n.s.); 4→8 zero (stable).
 - Raw: 1→4 PSNR +0.059 [+0.041, +0.078], LPIPS +0.0009 [+0.0000, +0.0018], MUSIQ −0.30.
-- The raw-weight trend for 6000–14000 was still being evaluated at the time of writing (`eval/A_loop_rms_step<N>_raw/`).
+
+Raw weights, same protocol (added 2026-12-15 11:40; `eval/A_loop_rms_step<N>_raw/`):
+
+| Step | PSNR-Y at 1 pass | LPIPS at 1 pass | 1→4 PSNR | 1→4 LPIPS | 1→4 DISTS | rho |
+|---|---|---|---|---|---|---|
+| 5000 | 24.908 | 0.2042 | +0.016 | +0.0010 | +0.0004 | 0.189 |
+| 8000 | 24.790 | 0.2013 | +0.050 | +0.0014 | +0.0005 | 0.227 |
+| 9000 | 24.788 | 0.2015 | +0.007 | +0.0018 | +0.0008 | 0.234 |
+| 10000 | 24.888 | 0.2012 | +0.063 | +0.0010 | +0.0005 | 0.239 |
+| 11000 | 24.938 | 0.2008 | +0.027 | +0.0013 | +0.0002 | 0.253 |
+| 12000 | 24.723 | 0.1993 | +0.015 | +0.0011 | +0.0007 | 0.260 |
+| 14000 | 24.851 | 0.2001 | +0.049 | +0.0015 | +0.0009 | 0.272 |
+| 15000 | 24.927 | 0.2019 | +0.059 | +0.0009 | +0.0002 | 0.280 |
+
+- Steps 6000 and 13000 are missing: their evaluations were stopped at 11:04 by the borrowed-GPU rule when another user's jobs started on GPUs 2 and 7, and were not restaged. Step 7000 was moved to GPU 5 and is added below when it finishes.
+- The raw weights are noisy from one checkpoint to the next: PSNR-Y at 1 pass moves between 24.72 and 24.94, and the 1→4 PSNR gain between +0.007 and +0.063, with no clear trend. The EMA weights are the ones to read. The raw LPIPS gain is positive at every step (+0.0009 to +0.0018) and so is the raw DISTS gain (+0.0002 to +0.0009), a little more than in the EMA weights.
 
 Reading [mine]:
 - **Tripling the training doubled the recurrent gain**, from +0.037 to +0.072 dB. From step 5000 on it rises at a steady rate of about +0.0035 dB per 1,000 updates (+0.017 over 5,000–10,000, +0.018 over 10,000–15,000), in proportion to the feedback size (gain / rho stays between 0.22 and 0.27).
